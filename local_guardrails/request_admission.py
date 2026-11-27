@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from io import BytesIO
 from itertools import accumulate
+from time import monotonic
 from typing import Final, Literal, cast
 
 import httpx
@@ -41,7 +42,7 @@ from litellm.litellm_core_utils.token_counter import (
     token_counter,  # pyright: ignore[reportUnknownVariableType]  # 上游 custom_tokenizer 包含裸 dict
 )
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
-from litellm.llms.anthropic.common_utils import AnthropicModelInfo, merge_anthropic_beta_headers
+from litellm.llms.anthropic.common_utils import AnthropicError, AnthropicModelInfo, merge_anthropic_beta_headers
 from litellm.llms.anthropic.count_tokens.handler import AnthropicCountTokensHandler
 from litellm.llms.anthropic.count_tokens.transformation import COUNT_TOKEN_OPTION_NAMES
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
@@ -80,6 +81,9 @@ _REMOTE_THRESHOLD: Final = 500_000
 _RECHECK_MARGIN: Final = 50_000
 _MAX_LOCAL_INCREMENT: Final = 20_000
 _CACHE_TTL: Final = 300
+_COUNT_TIMEOUT_SECONDS: Final = 30
+_MAX_IMAGE_COUNT_SECONDS: Final = 120
+_IMAGE_UPLOAD_BYTES_PER_SECOND: Final = 128 * 1024
 _NON_CHAT_MODES: Final = frozenset(
     (
         "embedding",
@@ -486,7 +490,20 @@ async def _prepare_claude(data: Mapping[str, object], call_type: CallTypes) -> P
     return PreparedClaudeRequest(model, base, _HEADERS.validate_python(validated_headers), body, cacheable)
 
 
-async def _send_count(prepared: PreparedClaudeRequest) -> int:
+def _inline_image_bytes(content: JsonValue) -> int:
+    if isinstance(content, list):
+        return sum(_inline_image_bytes(item) for item in content)
+    if not isinstance(content, dict):
+        return 0
+    if content.get("type") == "image":
+        source: Final = content.get("source")
+        if isinstance(source, dict) and source.get("type") == "base64" and isinstance(data := source.get("data"), str):
+            return len(data)
+        return 0
+    return _inline_image_bytes(content.get("content"))
+
+
+async def _send_count(prepared: PreparedClaudeRequest, call_id: str | None) -> int:
     body: Final = prepared.body
     messages: Final = _JSON_MESSAGES.validate_python(body.get("messages"))
     headers: Final = {key.lower(): value for key, value in prepared.headers.items() if key.lower() != "content-type"}
@@ -500,17 +517,34 @@ async def _send_count(prepared: PreparedClaudeRequest) -> int:
         if messages_carry_output_config(messages)
         else headers
     )
-    async with asyncio.timeout(30):
-        response: Final = await AnthropicCountTokensHandler().handle_count_tokens_request(
-            model=prepared.model,
-            messages=messages,
-            auth_header=count_headers,
-            api_base=prepared.api_base,
-            timeout=30,
-            tools=_JSON_MESSAGES.validate_python(body["tools"]) if body.get("tools") is not None else None,
-            system=body.get("system"),
-            optional_params={key: body[key] for key in COUNT_TOKEN_OPTION_NAMES if key in body},
+    image_bytes: Final = _inline_image_bytes(body.get("messages"))
+    timeout_seconds: Final = min(
+        _MAX_IMAGE_COUNT_SECONDS, max(_COUNT_TIMEOUT_SECONDS, math.ceil(image_bytes / _IMAGE_UPLOAD_BYTES_PER_SECOND))
+    )
+    started: Final = monotonic()
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            response: Final = await AnthropicCountTokensHandler().handle_count_tokens_request(
+                model=prepared.model,
+                messages=messages,
+                auth_header=count_headers,
+                api_base=prepared.api_base,
+                timeout=httpx.Timeout(timeout_seconds, connect=_COUNT_TIMEOUT_SECONDS, pool=_COUNT_TIMEOUT_SECONDS),
+                tools=_JSON_MESSAGES.validate_python(body["tools"]) if body.get("tools") is not None else None,
+                system=body.get("system"),
+                optional_params={key: body[key] for key in COUNT_TOKEN_OPTION_NAMES if key in body},
+            )
+    except (TimeoutError, AnthropicError) as error:
+        verbose_proxy_logger.warning(
+            "Claude 上游计数失败，请求=%s，图片编码=%d 字节，耗时=%.1f 秒，时限=%d 秒，异常=%s，状态=%s",
+            call_id,
+            image_bytes,
+            monotonic() - started,
+            timeout_seconds,
+            type(error).__name__,
+            error.status_code if isinstance(error, AnthropicError) else None,
         )
+        raise
     count: Final = response.get("input_tokens")
     if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
         raise ValueError("Claude 上游未返回有效 input_tokens")
@@ -874,6 +908,7 @@ class RequestAdmission(CustomLogger):
         self, data: Mapping[str, object], call_type: CallTypes, candidate: Candidate, local_tokens: int
     ) -> None:
         prepared: Final = await _prepare_claude(data, call_type)
+        call_id: Final = data.get("litellm_call_id")
         body: Final = prepared.body
         fingerprints: Final = await offload_token_count(_fingerprints)(body)
         scope: Final = _count_scope(data, prepared, candidate.model, call_type)
@@ -890,7 +925,7 @@ class RequestAdmission(CustomLogger):
             if local_tokens >= _REMOTE_THRESHOLD and hidden_thinking and (reused is None or reused.source != "usage"):
                 verbose_proxy_logger.info(
                     "Claude 加密历史缺少可信用量，请求=%s，本地=%s，已拒绝",
-                    data.get("litellm_call_id"),
+                    call_id,
                     local_tokens,
                 )
                 raise litellm.ContextWindowExceededError(
@@ -908,7 +943,7 @@ class RequestAdmission(CustomLogger):
                 if reused is not None and use_record
                 else local_tokens
                 if not needs_remote
-                else await _send_count(prepared)
+                else await _send_count(prepared, call_id if isinstance(call_id, str) else None)
                 if self._claude_counter is None
                 else await self._claude_counter(data, call_type)
             )
@@ -930,7 +965,7 @@ class RequestAdmission(CustomLogger):
         if source != "local":
             verbose_proxy_logger.info(
                 "Claude 上下文预检，请求=%s，本地=%s，核验=%s，来源=%s，拒绝=%s",
-                data.get("litellm_call_id"),
+                call_id,
                 local_tokens,
                 count,
                 source,

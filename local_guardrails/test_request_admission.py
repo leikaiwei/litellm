@@ -1070,6 +1070,50 @@ async def test_hybrid_remote_threshold_and_authoritative_remote_count(local_toke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "edge,copies,elapsed,accepted",
+    ((1536, 1, 45, True), (640, 4, 45, True), (2, 1, 45, False), (1024, 5, 135, False)),
+    ids=("large-image", "tool-screenshots", "small-image", "stalled-multi-image"),
+)
+async def test_remote_count_on_slow_image_upload(
+    monkeypatch: pytest.MonkeyPatch, edge: int, copies: int, elapsed: int, accepted: bool
+) -> None:
+    with BytesIO() as output:
+        Image.new("RGB", (edge, edge)).save(output, format="PNG", compress_level=0)
+        encoded: Final = base64.b64encode(output.getvalue()).decode("ascii")
+    image: Final = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": encoded}}
+    content: Final = (
+        [image] if copies == 1 else [{"type": "tool_result", "tool_use_id": "screens", "content": [image] * copies}]
+    )
+    messages: Final = [{"role": "user", "content": content}]
+
+    async def upload(request: httpx.Request) -> httpx.Response:
+        assert TypeAdapter(dict[str, object]).validate_json(request.content)["messages"] == messages
+        timeouts: Final = TypeAdapter(dict[str, float]).validate_python(request.extensions["timeout"])
+        if timeouts["write"] < min(35, elapsed):
+            raise httpx.WriteTimeout("模拟大图片慢速上传", request=request)
+        loop: Final = asyncio.get_running_loop()
+        real_time: Final = loop.time
+        with patch.object(loop, "time", lambda: real_time() + elapsed):
+            await asyncio.sleep(0.001)
+        return httpx.Response(200, json={"input_tokens": 1000})
+
+    client: Final = _install_hybrid_transport(monkeypatch, upload)
+    hook: Final = RequestAdmission(local_counter=HybridCounter().local_count, cache=DualCache())
+    try:
+        pending: Final = hook.async_pre_call_deployment_hook(
+            _hybrid_request(messages=messages), CallTypes.aanthropic_messages
+        )
+        if accepted:
+            await pending
+        else:
+            with pytest.raises(litellm.BadRequestError, match="上游计数失败"):
+                await pending
+    finally:
+        await client.client.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("remote_tokens", (950_000, 950_001))
 async def test_hybrid_remote_limit_rejects_locally_acceptable_input(remote_tokens: int) -> None:
     counter: Final = HybridCounter(remote_tokens=remote_tokens)
