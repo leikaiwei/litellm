@@ -59,7 +59,7 @@ CallerModelGate: TypeAlias = Callable[[str], Awaitable[CallerModelVerdict]]
 _MAPPING: Final = TypeAdapter(Mapping[str, object])
 _OBJECTS: Final = TypeAdapter(tuple[object, ...])
 _JSON_VALUE: Final = TypeAdapter(object)
-_ExistingResult: Final = TypeVar("_ExistingResult")
+_ExistingResult = TypeVar("_ExistingResult")
 
 CLASSIFIER_SYSTEM_PROMPT: Final = """You are the safety classifier for a coding agent that runs tool calls without asking the user first.
 You read the conversation so far and the tool calls the agent wants to run next, and you decide for each one

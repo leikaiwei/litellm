@@ -2248,6 +2248,7 @@ def completion_cost(
         caller_set_prices: Final = (
             explicit_pricing or custom_cost_per_token is not None or custom_cost_per_second is not None
         )
+        reported_cost_applies: Final = not litellm.always_use_local_pricing and not caller_set_prices
         custom_priced_request_model: Final = model if custom_pricing is True else None
         configured_cost_per_query: Final = (
             _configured_search_cost_per_query(litellm_logging_obj) if custom_pricing else None
@@ -2320,7 +2321,7 @@ def completion_cost(
                 vertex_location=vertex_location,
                 standard_built_in_tools_params=standard_built_in_tools_params,
                 litellm_logging_obj=litellm_logging_obj,
-                reported_cost_applies=not litellm.always_use_local_pricing and not caller_set_prices,
+                reported_cost_applies=reported_cost_applies,
             )
             if pricing_provider_override is None
             and custom_cost_per_token is None
@@ -2635,8 +2636,7 @@ def completion_cost(
                     model.removeprefix("ai21/") if idx >= len(potential_model_names) else model
                 )
                 if (
-                    not litellm.always_use_local_pricing
-                    and not caller_set_prices
+                    reported_cost_applies
                     and (reported_cost := billed_usage_cost(priced_response, custom_llm_provider)) is not None
                     and not _has_registered_rerank_price(call_type, model, custom_llm_provider)
                 ):

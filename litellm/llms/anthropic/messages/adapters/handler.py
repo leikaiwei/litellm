@@ -971,7 +971,11 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         excluded_keys: Final = (
             ANTHROPIC_ONLY_REQUEST_KEYS
             | CONVERTED_STREAM_KEYS
-            | ({"anthropic_messages", "mcp_servers"} if strips_mcp_servers or target_provider == "custom_openai" else {"anthropic_messages"})
+            | (
+                {"anthropic_messages", "mcp_servers"}
+                if strips_mcp_servers or target_provider == "custom_openai"
+                else {"anthropic_messages"}
+            )
             | (
                 {"reasoning_effort"}
                 if LiteLLMMessagesToCompletionTransformationHandler._drops_client_off_switch(

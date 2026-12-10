@@ -2799,12 +2799,8 @@ class Logging(LiteLLMLoggingBaseClass):
             priced_result, "_hidden_params"
         ):
             hidden_params: Final = result_hidden_params
-            if (
-                not litellm.always_use_local_pricing
-                and not ignore_stamped_cost
-                and "response_cost" in hidden_params
-                and hidden_params["response_cost"] is not None
-            ):  # use cost if already calculated
+            use_stamped_cost: Final = not litellm.always_use_local_pricing and not ignore_stamped_cost
+            if use_stamped_cost and "response_cost" in hidden_params and hidden_params["response_cost"] is not None:
                 self._record_zero_cost_diagnostic(
                     priced_result,
                     hidden_params["response_cost"],
@@ -3290,9 +3286,10 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
     def _response_price_is_known(self, result: object, cost: float, payload: StandardLoggingPayload) -> bool:
-        if (
-            cost != 0
-            or (not litellm.always_use_local_pricing and self._provider_reported_cost == 0)
+        if cost != 0:
+            return True
+        if not litellm.always_use_local_pricing and (
+            self._provider_reported_cost == 0
             or get_response_cost_from_hidden_params(get_hidden_params_dict(result)) == 0
         ):
             return True
