@@ -4,6 +4,8 @@ Fork 自 [BerriAI/litellm](https://github.com/BerriAI/litellm)，在上游基础
 
 2026-12-11 同步上游稳定版 [v1.113.1](https://github.com/BerriAI/litellm/releases/tag/v1.113.1)。发布标签为 `v1.113.1-fork`，镜像从新版 Dockerfile 构建，沿用 Docker Hub 和 GHCR 的单次 x86_64 发布流程。[构建说明](litellm/deploy/docker/README.md#fork-发布流程)
 
+北京时间 04:15 完成生产切换。主代理和 usage-api 使用同一镜像 `leikaiwei/litellm@sha256:b55889c74c979f0aaba6486ab8440b7817f3a21916ab27ab657cceef1f167a8d`，发布源码为 `516d45d5d67`。36 项数据库迁移全部完成，管理界面、用量查询、Chat Completions、Responses 和 Messages 的生产请求已验证。切换期间就绪探测中断 212 秒。[镜像构建记录](https://github.com/leikaiwei/litellm/actions/runs/48622937132)
+
 2026-11-21 同步上游稳定版 [v1.110.2](https://github.com/BerriAI/litellm/releases/tag/v1.110.2)，生产主代理和 usage-api 的切换另行执行
 
 `v1.110.2-fork` 对应提交 `e3fc0f2e964`，已发布到 Docker Hub 和 GHCR。服务器升级可固定使用 `leikaiwei/litellm@sha256:64ad8228d4b35f23b9499c22c0d356494d6fe07445c1b96b881604ce1a65e51f`。[GitHub 构建记录](https://github.com/leikaiwei/litellm/actions/runs/44879592469)
