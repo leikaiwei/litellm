@@ -178,11 +178,10 @@ Responses 正常的加密 reasoning、compaction 历史改为保留并交给上�
 **Anthropic 能力头定向透传** — `proxy/litellm_pre_call_utils.py`
 - 打 `/v1/messages` 时把客户端的 `anthropic-beta` / `anthropic-version` 透传给下游。Claude Code 的工具 / Agent 能力由 beta 头声明，不透传下游就当这些能力不存在。只放这两个非敏感能力头，不做通用头转发
 
-**本地价格表补缺远端** — `litellm_core_utils/get_model_cost_map.py`
-- 远端价格表拉下来后，把本地 `model_prices_and_context_window.json` 里远端还没有的条目补进去。远端优先，本地只补缺，故上游发布某个模型后自动以上游为准
-- 需要它是因为 fork 里加了上游尚未收录的模型（如 `anthropic/deepseek-v4-pro`），不补的话联网拉表会把这些条目整个丢掉
-- 1.103.1 同步时扩面：上游把远端加载重构成三条路径，启动时同步首拉（`get_model_cost_map`）、首拉遇瞬时错误后的后台重试（`_retry_remote_fetch_in_background`）、proxy 运行期重载（`refetch_model_cost_map`）。原补丁只挂在同步首拉上，另外两条一旦生效就会用纯远端表整体替换，把本地条目丢掉。现在三处统一走 `_finalize_remote_model_cost_map`，测试覆盖首拉与运行期重载两条入口
-- 1.104.0 同步时复核：上游在 `_finalize_loaded_model_cost_map` 里加了一份「最近一次加载的目录」快照（`loaded_model_cost_map`，供模型管理接口读）。我们的 `_finalize_remote_model_cost_map` 是先补缺再调它，所以快照里同样带着本地条目，不用改
+**模型价格目录刷新**
+
+从 1.113.1 起，Python 代理和 Rust 网关共用 `model-catalog-refresh`。启动加载和运行时刷新先校验原始远端目录，再补入镜像独有的模型。同名条目采用完整的远端记录。远端版本和 ETag 仍取自原始响应，服务端未修改目录时可以继续复用缓存。
+
 
 1.108.0 同步核对结论（2026-11-05）：以正式发布标签为基线，保留现有 fork 补丁。主线已合并的工具数组计数修复仍未进入该标签，继续保留回移。空回复缓存判定保留新版缓存目标追踪和 provider 排除规则；deployment guardrail 保留新版执行标记的 `finally`，继续覆盖 Messages。新增的 `_provider_reported_cost` 分支同样遵守 `always_use_local_pricing`，避免绕过本地定价。DeepSeek HTTP 错误重试 override 同步接收新版 `request_body` 参数。旧补丁按新版类型和不可变规则收敛，不调整 lint 或类型预算
 
