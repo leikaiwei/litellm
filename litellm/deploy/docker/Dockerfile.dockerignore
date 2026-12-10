@@ -22,6 +22,7 @@ hive-mind-prompt-*.txt
 
 # Python virtual environments and version managers
 .venv/
+.venv-typecheck/
 venv/
 **/.venv/
 **/venv/
@@ -52,10 +53,13 @@ build/
 litellm/ui/litellm-dashboard/.next
 litellm/ui/litellm-dashboard/out
 litellm/rust/target/
+litellm-rust/target/
 litellm/rust_bridge/_native*.so
 *.log
 .env
 .env.local
+.ops-runbook/
+CLAUDE.local.md
 
 litellm/deploy/**
 !litellm/deploy/docker/

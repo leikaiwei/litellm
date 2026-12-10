@@ -1,4 +1,3 @@
-CLAUDE.local.md
 .python-version
 .venv
 tests/e2e/.fixtures/
@@ -20,6 +19,7 @@ __pycache__/
 litellm/rust_bridge/_native*.so
 litellm/rust_bridge/_native*.pyd
 litellm/rust/target/
+litellm-rust/target/
 
 # Python package build output
 dist/
