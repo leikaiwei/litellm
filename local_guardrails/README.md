@@ -1005,9 +1005,10 @@ litellm_settings:
 LITELLM_LOCAL_MODEL_COST_MAP=True .venv/bin/python -m pytest local_guardrails/test_request_admission.py -q
 ```
 
-测试禁止 TCP，覆盖三协议图片、上下文边界、system/tools 计数、合法服务端工具历史、本地计数失败、
+测试仅允许本机回环连接，覆盖三协议图片、上下文边界、system/tools 计数、合法服务端工具历史、本地计数失败、
 模型候选过滤、直接 deployment ID、上下文 fallback，以及已有自动压缩后发送的真实 Router
-流程。Claude 回归覆盖三个系列及 Messages、Chat、Responses，验证普通小请求不调用计数，
+流程。模拟供应商通过 HTTP 接收 Rust 和 Python 两条传输路径的请求。Claude 回归覆盖三个系列及
+Messages、Chat、Responses，验证普通小请求不调用计数，
 500000 边界的未知加密历史直接拒绝，低远程缓存不能绕过真实用量保护。普通和流式 Messages
 验证安全基准跨过触发线仍可续用、缓存读写输入与输出完整计入、并发迟到的高用量不被低计数
 覆盖，以及上游明确超限后阻止重复请求、压缩后恢复。计数失败或超过上限不发送该部署生成。

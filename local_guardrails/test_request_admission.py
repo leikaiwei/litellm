@@ -2,7 +2,9 @@ import asyncio
 import base64
 import copy
 import json
+import sys
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping
+from inspect import isawaitable
 from io import BytesIO
 from time import time
 from types import SimpleNamespace
@@ -11,9 +13,11 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from PIL import Image
 from pydantic import TypeAdapter
-from pytest_socket import disable_socket, enable_socket
+from pytest_socket import disable_socket, enable_socket, socket_allow_hosts
 
 import litellm
 from litellm import ModelResponse
@@ -23,8 +27,6 @@ from litellm.caching.redis_cache import RedisCache
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.prompt_templates.common_utils import encrypted_reasoning_signature
 from litellm.litellm_core_utils.token_counter import high_detail_image_token_upper_bound
-from litellm.llms.anthropic.chat import handler as chat_handler
-from litellm.llms.anthropic.count_tokens import handler as count_handler
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
 from litellm.llms.anthropic.messages.stream_assembly import assemble_anthropic_sse_stream
 from litellm.llms.compaction import CompactionProtocol
@@ -35,7 +37,7 @@ from litellm.proxy.common_utils import config_sync_pubsub
 from litellm.responses.litellm_completion_transformation.compaction_items import summary_only_compaction_content
 from litellm.router_strategy.complexity_router.context_compaction import compaction_executor
 from litellm.types.llms.anthropic import ANTHROPIC_MID_CONVERSATION_OUTPUT_CONFIG_BETA_HEADER
-from litellm.types.llms.openai import AllMessageValues
+from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolParam
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.utils import CallTypes, Choices
 from litellm.utils import custom_llm_setup
@@ -116,15 +118,18 @@ async def test_system_and_tools_are_included_in_limit(field: str) -> None:
 @pytest.mark.parametrize("anthropic", (False, True))
 async def test_named_tool_choice_is_included_in_context_budget(anthropic: bool) -> None:
     messages: Final = _messages()
+    tools: Final[list[ChatCompletionToolParam]] = [
+        {"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}
+    ]
     baseline: Final = litellm.token_counter(  # pyright: ignore[reportUnknownMemberType]  # 上游计数器仍有未注解参数
-        model=_MODEL, messages=messages
+        model=_MODEL, messages=messages, tools=tools
     )
     choice: Final = (
         {"type": "tool", "name": "read"} if anthropic else {"type": "function", "function": {"name": "read"}}
     )
-    assert await _filter(messages, limit=baseline + 1)
+    assert await _filter(messages, tools=tools, limit=baseline + 1)
     with pytest.raises(litellm.ContextWindowExceededError):
-        await _filter(messages, limit=baseline + 1, tool_choice=choice)
+        await _filter(messages, tools=tools, limit=baseline + 1, tool_choice=choice)
 
 
 @pytest.mark.asyncio
@@ -725,6 +730,7 @@ async def test_existing_router_compaction_runs_before_final_admission(
         router.reset()
 
 
+_CLAUDE_API_BASE: Final = "https://counter.invalid"
 _OPUS: Final = "claude-opus-5-5"
 _CLAUDE_MODELS: Final = (_OPUS, "claude-sonnet-5-5", "claude-haiku-5-5")
 
@@ -732,7 +738,7 @@ _CLAUDE_MODELS: Final = (_OPUS, "claude-sonnet-5-5", "claude-haiku-5-5")
 def _claude_deployment(limit: int = 100, model: str = _OPUS) -> dict[str, object]:
     return {
         "model_name": "claude-fixture",
-        "litellm_params": {"model": f"anthropic/{model}", "api_key": "test-key", "api_base": "https://counter.invalid"},
+        "litellm_params": {"model": f"anthropic/{model}", "api_key": "test-key", "api_base": _CLAUDE_API_BASE},
         "model_info": {"id": "claude-fixture", "max_input_tokens": limit},
     }
 
@@ -761,16 +767,27 @@ class ClaudeTransport:
         )
 
 
-def _install_claude_transport(monkeypatch: pytest.MonkeyPatch, transport: ClaudeTransport) -> AsyncHTTPHandler:
-    client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(transport))
+async def _serve_claude(
+    monkeypatch: pytest.MonkeyPatch,
+    transport: Callable[[httpx.Request], httpx.Response | Coroutine[None, None, httpx.Response]],
+) -> TestServer:
+    enable_socket()
+    socket_allow_hosts(["127.0.0.1"], allow_unix_socket=True)
 
-    def get_client(llm_provider: object) -> AsyncHTTPHandler:
-        return client
+    async def handle(request: web.Request) -> web.Response:
+        incoming: Final = httpx.Request(
+            request.method, str(request.url), headers=request.headers, content=await request.read()
+        )
+        pending: Final = transport(incoming)
+        response: Final = await pending if isawaitable(pending) else pending
+        return web.Response(status=response.status_code, headers=response.headers, body=await response.aread())
 
-    monkeypatch.setattr(count_handler, "get_async_httpx_client", get_client)
-    monkeypatch.setattr(chat_handler, "get_async_httpx_client", get_client)
-    monkeypatch.setattr(llm_http_handler, "get_async_httpx_client", get_client)
-    return client
+    app: Final = web.Application()
+    app.router.add_post("/{path:.*}", handle)
+    server: Final = TestServer(app, host="127.0.0.1")
+    await server.start_server()
+    monkeypatch.setattr(sys.modules[__name__], "_CLAUDE_API_BASE", str(server.make_url("/")).rstrip("/"))
+    return server
 
 
 @pytest.mark.asyncio
@@ -779,7 +796,7 @@ async def test_claude_container_remains_rejected_before_inference(
     monkeypatch: pytest.MonkeyPatch, call_type: CallTypes
 ) -> None:
     transport: Final = ClaudeTransport()
-    client: Final = _install_claude_transport(monkeypatch, transport)
+    server: Final = await _serve_claude(monkeypatch, transport)
     try:
         with pytest.raises(litellm.BadRequestError, match="container.*无法本地核验"):
             await RequestAdmission().async_pre_call_deployment_hook(
@@ -795,7 +812,7 @@ async def test_claude_container_remains_rejected_before_inference(
             )
         assert transport.requests == ()
     finally:
-        await client.client.aclose()
+        await server.close()
 
 
 @pytest.mark.asyncio
@@ -812,7 +829,7 @@ async def test_claude_chat_extra_body_remains_rejected_before_inference(
     monkeypatch: pytest.MonkeyPatch, extra: dict[str, object]
 ) -> None:
     transport: Final = ClaudeTransport()
-    client: Final = _install_claude_transport(monkeypatch, transport)
+    server: Final = await _serve_claude(monkeypatch, transport)
     monkeypatch.setattr(litellm, "callbacks", [RequestAdmission()])
     router: Final = litellm.Router(model_list=[_claude_deployment()], num_retries=0)
     try:
@@ -823,7 +840,7 @@ async def test_claude_chat_extra_body_remains_rejected_before_inference(
         assert transport.requests == ()
     finally:
         router.reset()
-        await client.client.aclose()
+        await server.close()
 
 
 @pytest.mark.asyncio
@@ -833,7 +850,7 @@ async def test_real_router_claude_generates_without_remote_counting(
     monkeypatch: pytest.MonkeyPatch, model: str, route: str
 ) -> None:
     transport: Final = ClaudeTransport()
-    client: Final = _install_claude_transport(monkeypatch, transport)
+    server: Final = await _serve_claude(monkeypatch, transport)
     monkeypatch.setattr(litellm, "callbacks", [RequestAdmission()])
     router: Final = litellm.Router(model_list=[_claude_deployment(limit=10000, model=model)], num_retries=0)
     try:
@@ -853,7 +870,7 @@ async def test_real_router_claude_generates_without_remote_counting(
         assert tuple(request.url.path for request in transport.requests) == ("/v1/messages",)
     finally:
         router.reset()
-        await client.client.aclose()
+        await server.close()
 
 
 @pytest.mark.asyncio
@@ -881,7 +898,7 @@ async def test_claude_local_admission_preserves_generation_request(
             )
         return response
 
-    client: Final = _install_hybrid_transport(monkeypatch, upstream)
+    server: Final = await _serve_claude(monkeypatch, upstream)
     router: Final = litellm.Router(model_list=[_claude_deployment(limit=10000, model=model)], num_retries=0)
     schema: Final = {"type": "object", "properties": {"query": {"type": "string"}}}
     headers: Final = {
@@ -889,6 +906,8 @@ async def test_claude_local_admission_preserves_generation_request(
         "x-app": "configured-inference",
         "anthropic-beta": "fixture-original-beta",
     }
+
+    empty_content: Final[list[dict[str, object]]] = []
 
     async def request() -> None:
         if route == "messages":
@@ -903,7 +922,7 @@ async def test_claude_local_admission_preserves_generation_request(
                             {"type": "text", "text": "Ready"},
                         ],
                     },
-                    {"role": "system", "content": [], "output_config": {"effort": "high"}},
+                    {"role": "system", "content": empty_content, "output_config": {"effort": "high"}},
                     {"role": "user", "content": "Continue"},
                 ],
                 system="System instructions",
@@ -964,7 +983,7 @@ async def test_claude_local_admission_preserves_generation_request(
             assert "fixture-original-beta" in counted.headers["anthropic-beta"].split(",")
     finally:
         router.reset()
-        await client.client.aclose()
+        await server.close()
 
 
 @pytest.mark.asyncio
@@ -1042,7 +1061,7 @@ def _hybrid_request(**overrides: object) -> dict[str, object]:
         "model": f"anthropic/{_OPUS}",
         "custom_llm_provider": "anthropic",
         "api_key": "fixture-provider-key",
-        "api_base": "https://counter.invalid",
+        "api_base": _CLAUDE_API_BASE,
         "model_info": {"id": "hybrid-deployment", "base_model": _OPUS, "max_input_tokens": 950_000},
         "litellm_metadata": {"user_api_key_hash": "fixture-caller"},
         "messages": _messages("Original history"),
@@ -1276,40 +1295,20 @@ class HybridTransport:
         )
 
 
-def _install_hybrid_transport(
-    monkeypatch: pytest.MonkeyPatch,
-    transport: Callable[[httpx.Request], httpx.Response]
-    | Callable[[httpx.Request], Coroutine[None, None, httpx.Response]],
-) -> AsyncHTTPHandler:
-    client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(transport))
-
-    def get_client(llm_provider: object, params: object = None, shared_session: object = None) -> AsyncHTTPHandler:
-        return client
-
-    monkeypatch.setattr(count_handler, "get_async_httpx_client", get_client)
-    monkeypatch.setattr(chat_handler, "get_async_httpx_client", get_client)
-    monkeypatch.setattr(llm_http_handler, "get_async_httpx_client", get_client)
-    monkeypatch.setattr(litellm, "module_level_aclient", client)
-    return client
-
-
 async def _hybrid_router_request(router: litellm.Router, route: str, stream: bool) -> object:
     schema: Final = {"type": "object", "properties": {"query": {"type": "string"}}}
     headers: Final = {"user-agent": "admission-fixture/1.0", "x-app": "admission-fixture"}
     if route == "messages":
-        return cast(
-            object,
-            await router.anthropic_messages(  # pyright: ignore[reportUnknownMemberType]  # 上游动态路由参数未标注
-                model="claude-fixture",
-                messages=_messages(),
-                system="System instructions",
-                tools=[{"name": "lookup", "description": "Find records", "input_schema": schema}],
-                thinking={"type": "adaptive"},
-                output_config={"effort": "high"},
-                max_tokens=128,
-                extra_headers=headers,
-                stream=stream,
-            ),
+        return await router.anthropic_messages(
+            model="claude-fixture",
+            messages=_messages(),
+            system="System instructions",
+            tools=[{"name": "lookup", "description": "Find records", "input_schema": schema}],
+            thinking={"type": "adaptive"},
+            output_config={"effort": "high"},
+            max_tokens=128,
+            extra_headers=headers,
+            stream=stream,
         )
     if route == "chat":
         return await router.acompletion(  # pyright: ignore[reportUnknownMemberType]  # 上游动态路由参数未标注
@@ -1325,17 +1324,14 @@ async def _hybrid_router_request(router: litellm.Router, route: str, stream: boo
             extra_headers=headers,
             stream=stream,
         )
-    return cast(
-        object,
-        await router.aresponses(  # pyright: ignore[reportUnknownMemberType]  # 上游动态路由参数未标注
-            model="claude-fixture",
-            input="Hello",
-            instructions="System instructions",
-            tools=[{"type": "function", "name": "lookup", "description": "Find records", "parameters": schema}],
-            max_output_tokens=128,
-            extra_headers=headers,
-            stream=stream,
-        ),
+    return await router.aresponses(
+        model="claude-fixture",
+        input="Hello",
+        instructions="System instructions",
+        tools=[{"type": "function", "name": "lookup", "description": "Find records", "parameters": schema}],
+        max_output_tokens=128,
+        extra_headers=headers,
+        stream=stream,
     )
 
 
@@ -1346,7 +1342,7 @@ async def test_hybrid_real_router_counts_the_generation_payload_before_sending(
     monkeypatch: pytest.MonkeyPatch, route: str, stream: bool
 ) -> None:
     transport: Final = HybridTransport()
-    client: Final = _install_hybrid_transport(monkeypatch, transport)
+    server: Final = await _serve_claude(monkeypatch, transport)
     counter: Final = HybridCounter()
     hook: Final = RequestAdmission(local_counter=counter.local_count, cache=DualCache())
     monkeypatch.setattr(litellm, "callbacks", [hook])
@@ -1372,7 +1368,7 @@ async def test_hybrid_real_router_counts_the_generation_payload_before_sending(
         assert frozenset(filter(None, generation_beta.split(","))) <= frozenset(filter(None, counted_beta.split(",")))
     finally:
         router.reset()
-        await client.client.aclose()
+        await server.close()
 
 
 @pytest.mark.asyncio
@@ -1382,7 +1378,7 @@ async def test_hybrid_real_router_never_generates_after_failed_or_excessive_coun
     monkeypatch: pytest.MonkeyPatch, remote_tokens: int, count_status: int, stream: bool
 ) -> None:
     transport: Final = HybridTransport(remote_tokens=remote_tokens, count_status=count_status)
-    client: Final = _install_hybrid_transport(monkeypatch, transport)
+    server: Final = await _serve_claude(monkeypatch, transport)
     counter: Final = HybridCounter()
     hook: Final = RequestAdmission(local_counter=counter.local_count, cache=DualCache())
     monkeypatch.setattr(litellm, "callbacks", [hook])
@@ -1394,7 +1390,7 @@ async def test_hybrid_real_router_never_generates_after_failed_or_excessive_coun
         assert all(request.url.path == "/v1/messages/count_tokens" for request in transport.requests)
     finally:
         router.reset()
-        await client.client.aclose()
+        await server.close()
 
 
 async def _hybrid_native_payload(response: object, stream: bool, allow_incomplete: bool = False) -> dict[str, object]:
@@ -1417,19 +1413,16 @@ async def _hybrid_native_round(
     allow_incomplete: bool = False,
     caller: str = "fixture-caller",
 ) -> tuple[dict[str, object], ...]:
-    response: Final = cast(
-        object,
-        await router.anthropic_messages(  # pyright: ignore[reportUnknownMemberType]  # 上游动态路由参数未标注
-            model="claude-fixture",
-            messages=[*history, {"role": "user", "content": "A short follow-up"}],
-            system="Preserve the conversation",
-            tools=[{"name": "lookup", "input_schema": {"type": "object"}}],
-            thinking={"type": "adaptive"},
-            context_management={"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
-            litellm_metadata={"user_api_key_hash": caller},
-            max_tokens=8192,
-            stream=stream,
-        ),
+    response: Final = await router.anthropic_messages(
+        model="claude-fixture",
+        messages=[*history, {"role": "user", "content": "A short follow-up"}],
+        system="Preserve the conversation",
+        tools=[{"name": "lookup", "input_schema": {"type": "object"}}],
+        thinking={"type": "adaptive"},
+        context_management={"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+        litellm_metadata={"user_api_key_hash": caller},
+        max_tokens=8192,
+        stream=stream,
     )
     payload: Final = await _hybrid_native_payload(response, stream, allow_incomplete)
     content: Final = TypeAdapter(list[dict[str, object]]).validate_python(payload["content"])
@@ -1459,7 +1452,7 @@ async def test_hybrid_real_usage_blocks_growing_history_without_lower_remote_ove
             "output_tokens": 2605,
         },
     )
-    client: Final = _install_hybrid_transport(monkeypatch, transport)
+    server: Final = await _serve_claude(monkeypatch, transport)
     counter: Final = HybridCounter(local_tokens=local_tokens)
     hook: Final = RequestAdmission(local_counter=counter.local_count, cache=DualCache())
     monkeypatch.setattr(litellm, "callbacks", [hook])
@@ -1496,7 +1489,7 @@ async def test_hybrid_real_usage_blocks_growing_history_without_lower_remote_ove
         )
     finally:
         router.reset()
-        await client.client.aclose()
+        await server.close()
 
 
 @pytest.mark.asyncio
@@ -1508,7 +1501,7 @@ async def test_hybrid_native_usage_survives_crossing_threshold_without_extra_cal
         signed_thinking=True,
         usage={"input_tokens": 400_000, "output_tokens": 1000},
     )
-    client: Final = _install_hybrid_transport(monkeypatch, transport)
+    server: Final = await _serve_claude(monkeypatch, transport)
 
     def local_count(data: Mapping[str, object], model: str) -> int:
         if frozenset(data) == frozenset(("messages",)):
@@ -1527,7 +1520,7 @@ async def test_hybrid_native_usage_survives_crossing_threshold_without_extra_cal
         assert not any(request.url.path == "/v1/messages/count_tokens" for request in transport.requests)
     finally:
         router.reset()
-        await client.client.aclose()
+        await server.close()
 
 
 @pytest.mark.asyncio
@@ -1550,7 +1543,7 @@ async def test_hybrid_success_usage_remains_effective_when_completed_history_can
             raise TimeoutError("fixture completed history recount timed out")
         return 499_000
 
-    client: Final = _install_hybrid_transport(monkeypatch, transport)
+    server: Final = await _serve_claude(monkeypatch, transport)
     hook: Final = RequestAdmission(local_counter=local_count, cache=DualCache())
     monkeypatch.setattr(litellm, "callbacks", [hook])
     router: Final = litellm.Router(model_list=[_claude_deployment(limit=950_000)], num_retries=0)
@@ -1566,7 +1559,7 @@ async def test_hybrid_success_usage_remains_effective_when_completed_history_can
         assert not any(request.url.path == "/v1/messages/count_tokens" for request in transport.requests)
     finally:
         router.reset()
-        await client.client.aclose()
+        await server.close()
 
 
 @pytest.mark.asyncio
@@ -1606,7 +1599,7 @@ async def test_hybrid_late_success_usage_overrides_existing_remote_count_for_the
             return increment_tokens
         return 524_451 if release_first.is_set() else 499_000
 
-    client: Final = _install_hybrid_transport(monkeypatch, transport)
+    server: Final = await _serve_claude(monkeypatch, transport)
     hook: Final = RequestAdmission(local_counter=local_count, cache=DualCache())
     monkeypatch.setattr(litellm, "callbacks", [hook])
     router: Final = litellm.Router(model_list=[_claude_deployment(limit=950_000)], num_retries=0)
@@ -1628,7 +1621,7 @@ async def test_hybrid_late_success_usage_overrides_existing_remote_count_for_the
         release_first.set()
         await asyncio.wait_for(first, timeout=5)
         router.reset()
-        await client.client.aclose()
+        await server.close()
 
 
 @pytest.mark.asyncio
@@ -1657,7 +1650,7 @@ async def test_hybrid_provider_overflow_blocks_retries_and_growth_until_history_
             },
         )
 
-    client: Final = _install_hybrid_transport(monkeypatch, transport)
+    server: Final = await _serve_claude(monkeypatch, transport)
     counter: Final = HybridCounter(local_tokens=499_000 if hidden_history else 524_451)
     hook: Final = RequestAdmission(local_counter=counter.local_count, cache=DualCache())
     monkeypatch.setattr(litellm, "callbacks", [hook])
@@ -1696,7 +1689,7 @@ async def test_hybrid_provider_overflow_blocks_retries_and_growth_until_history_
         )
     finally:
         router.reset()
-        await client.client.aclose()
+        await server.close()
 
 
 @pytest.mark.asyncio
@@ -1719,7 +1712,7 @@ async def test_hybrid_unconfirmed_provider_error_does_not_mark_history_as_oversi
             return response
         return httpx.Response(400, json={"error": {"type": "invalid_request_error", "message": message}})
 
-    client: Final = _install_hybrid_transport(monkeypatch, transport)
+    server: Final = await _serve_claude(monkeypatch, transport)
     counter: Final = HybridCounter(local_tokens=524_451)
     hook: Final = RequestAdmission(local_counter=counter.local_count, cache=DualCache())
     monkeypatch.setattr(litellm, "callbacks", [hook])
@@ -1734,7 +1727,7 @@ async def test_hybrid_unconfirmed_provider_error_does_not_mark_history_as_oversi
         assert sum(request.url.path == "/v1/messages/count_tokens" for request in backend.requests) == 1
     finally:
         router.reset()
-        await client.client.aclose()
+        await server.close()
 
 
 @pytest.mark.asyncio
@@ -1767,7 +1760,7 @@ async def test_hybrid_fallback_overflow_does_not_poison_the_original_claude_hist
             )
         return response
 
-    client: Final = _install_hybrid_transport(monkeypatch, transport)
+    server: Final = await _serve_claude(monkeypatch, transport)
     counter: Final = HybridCounter(local_tokens=524_451)
     hook: Final = RequestAdmission(local_counter=counter.local_count, cache=DualCache())
     monkeypatch.setattr(litellm, "callbacks", [hook])
@@ -1779,7 +1772,7 @@ async def test_hybrid_fallback_overflow_does_not_poison_the_original_claude_hist
                 "litellm_params": {
                     "model": "openai/gpt-6.1-sol",
                     "api_key": "fixture-fallback-key",
-                    "api_base": "https://fallback.invalid/v1",
+                    "api_base": f"{_CLAUDE_API_BASE}/v1",
                 },
                 "model_info": {"id": "fallback-fixture", "max_input_tokens": 950_000},
             },
@@ -1798,7 +1791,7 @@ async def test_hybrid_fallback_overflow_does_not_poison_the_original_claude_hist
         assert sum(request.url.path == "/v1/messages/count_tokens" for request in backend.requests) == 1
     finally:
         router.reset()
-        await client.client.aclose()
+        await server.close()
 
 
 @pytest.mark.asyncio
@@ -1822,7 +1815,7 @@ async def test_hybrid_large_unknown_hidden_history_is_rejected_even_with_a_low_r
         priming: Final = remote_cached and not any(request.url.path == "/v1/messages" for request in backend.requests)
         return 499_999 if priming else 500_000
 
-    client: Final = _install_hybrid_transport(monkeypatch, transport)
+    server: Final = await _serve_claude(monkeypatch, transport)
     hook: Final = RequestAdmission(local_counter=local_count, cache=DualCache())
     monkeypatch.setattr(litellm, "callbacks", [hook])
     router: Final = litellm.Router(model_list=[_claude_deployment(limit=950_000)], num_retries=0)
@@ -1849,7 +1842,7 @@ async def test_hybrid_large_unknown_hidden_history_is_rejected_even_with_a_low_r
         assert sum(request.url.path == "/v1/messages" for request in backend.requests) == int(remote_cached)
     finally:
         router.reset()
-        await client.client.aclose()
+        await server.close()
 
 
 @pytest.mark.asyncio
@@ -1860,7 +1853,7 @@ async def test_hybrid_unknown_hidden_history_requires_remote_count_below_local_t
     monkeypatch: pytest.MonkeyPatch, stream: bool, hidden_kind: str, remote_tokens: int, count_status: int
 ) -> None:
     transport: Final = HybridTransport(remote_tokens=remote_tokens, count_status=count_status, signed_thinking=True)
-    client: Final = _install_hybrid_transport(monkeypatch, transport)
+    server: Final = await _serve_claude(monkeypatch, transport)
     counter: Final = HybridCounter(local_tokens=499_000)
     hook: Final = RequestAdmission(local_counter=counter.local_count, cache=DualCache())
     monkeypatch.setattr(litellm, "callbacks", [hook])
@@ -1885,7 +1878,7 @@ async def test_hybrid_unknown_hidden_history_requires_remote_count_below_local_t
         assert sum(request.url.path == "/v1/messages" for request in transport.requests) == int(accepted)
     finally:
         router.reset()
-        await client.client.aclose()
+        await server.close()
 
 
 @pytest.mark.asyncio
@@ -1900,7 +1893,7 @@ async def test_hybrid_changed_history_or_identity_does_not_reuse_old_usage_rejec
         signed_thinking=True,
         usage={"input_tokens": 996_852, "output_tokens": 2605},
     )
-    client: Final = _install_hybrid_transport(monkeypatch, transport)
+    server: Final = await _serve_claude(monkeypatch, transport)
     counter: Final = HybridCounter(local_tokens=local_tokens)
     hook: Final = RequestAdmission(local_counter=counter.local_count, cache=DualCache())
     monkeypatch.setattr(litellm, "callbacks", [hook])
@@ -1930,7 +1923,7 @@ async def test_hybrid_changed_history_or_identity_does_not_reuse_old_usage_rejec
         )
     finally:
         router.reset()
-        await client.client.aclose()
+        await server.close()
 
 
 @pytest.mark.asyncio
@@ -1950,7 +1943,7 @@ async def test_hybrid_native_success_reuses_signed_history_and_rechecks_full_cac
         signed_thinking=True,
         usage=usage,
     )
-    client: Final = _install_hybrid_transport(monkeypatch, transport)
+    server: Final = await _serve_claude(monkeypatch, transport)
     counter: Final = HybridCounter()
     hook: Final = RequestAdmission(local_counter=counter.local_count, cache=DualCache())
     monkeypatch.setattr(litellm, "callbacks", [hook])
@@ -1964,7 +1957,7 @@ async def test_hybrid_native_success_reuses_signed_history_and_rechecks_full_cac
         assert sum(request.url.path == "/v1/messages/count_tokens" for request in transport.requests) == expected_counts
     finally:
         router.reset()
-        await client.client.aclose()
+        await server.close()
 
 
 class HybridClock:
@@ -2023,7 +2016,7 @@ async def test_hybrid_count_uses_the_same_explicit_auth_and_beta_sources_as_gene
     monkeypatch: pytest.MonkeyPatch, native: bool
 ) -> None:
     transport: Final = HybridTransport()
-    client: Final = _install_hybrid_transport(monkeypatch, transport)
+    server: Final = await _serve_claude(monkeypatch, transport)
     counter: Final = HybridCounter()
     hook: Final = RequestAdmission(local_counter=counter.local_count)
     monkeypatch.setattr(litellm, "callbacks", [hook])
@@ -2055,7 +2048,7 @@ async def test_hybrid_count_uses_the_same_explicit_auth_and_beta_sources_as_gene
         assert frozenset(filter(None, generation_beta.split(","))) <= frozenset(filter(None, count_beta.split(",")))
     finally:
         router.reset()
-        await client.client.aclose()
+        await server.close()
 
 
 @pytest.mark.asyncio
@@ -2091,7 +2084,7 @@ async def test_hybrid_native_usage_requires_complete_unedited_response(
         context_management=context_management,
         complete_stream=complete_stream,
     )
-    client: Final = _install_hybrid_transport(monkeypatch, transport)
+    server: Final = await _serve_claude(monkeypatch, transport)
     counter: Final = HybridCounter()
     hook: Final = RequestAdmission(local_counter=counter.local_count, cache=DualCache())
     monkeypatch.setattr(litellm, "callbacks", [hook])
@@ -2107,7 +2100,7 @@ async def test_hybrid_native_usage_requires_complete_unedited_response(
         assert sum(request.url.path == "/v1/messages/count_tokens" for request in transport.requests) == 1
     finally:
         router.reset()
-        await client.client.aclose()
+        await server.close()
 
 
 @pytest.mark.asyncio
@@ -2147,7 +2140,7 @@ async def test_hybrid_slow_generation_starts_usage_anchor_ttl_on_success(monkeyp
             clock.now += 301
         return transport(request)
 
-    client: Final = _install_hybrid_transport(monkeypatch, delayed_transport)
+    server: Final = await _serve_claude(monkeypatch, delayed_transport)
     counter: Final = HybridCounter()
     hook: Final = RequestAdmission(local_counter=counter.local_count, cache=DualCache())
     monkeypatch.setattr(litellm, "callbacks", [hook])
@@ -2161,4 +2154,4 @@ async def test_hybrid_slow_generation_starts_usage_anchor_ttl_on_success(monkeyp
         assert sum(request.url.path == "/v1/messages/count_tokens" for request in transport.requests) == 1
     finally:
         router.reset()
-        await client.client.aclose()
+        await server.close()
