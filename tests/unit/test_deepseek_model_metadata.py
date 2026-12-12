@@ -11,8 +11,13 @@ field set to ``True``.
 
 import json
 import os
+from typing import Final
+
+import pytest
 
 import litellm
+from litellm.cost_calculator import completion_cost
+from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
 from litellm.utils import (
     supports_factory,
 )
@@ -56,10 +61,8 @@ class TestDeepSeekModelCostEntries:
         assert anthropic["litellm_provider"] == "anthropic"
         assert anthropic["input_cost_per_token"] == native["input_cost_per_token"]
         assert anthropic["output_cost_per_token"] == native["output_cost_per_token"]
-        assert (
-            anthropic["input_cost_per_token_cache_hit"]
-            == native["input_cost_per_token_cache_hit"]
-        )
+        assert anthropic["cache_read_input_token_cost"] == native["cache_read_input_token_cost"]
+        assert anthropic["input_cost_per_token_cache_hit"] == native["input_cost_per_token_cache_hit"]
         assert anthropic["supports_function_calling"] is True
 
     def test_main_json_anthropic_deepseek_v4_pro_pricing_exists(self):
@@ -75,6 +78,29 @@ class TestDeepSeekModelCostEntries:
         assert entry["litellm_provider"] == "anthropic"
         assert entry["input_cost_per_token"] == native["input_cost_per_token"]
         assert entry["output_cost_per_token"] == native["output_cost_per_token"]
+        assert entry["cache_read_input_token_cost"] == native["cache_read_input_token_cost"]
+
+
+def test_anthropic_deepseek_v4_pro_charges_the_native_rate_for_cache_reads() -> None:
+    model: Final = "anthropic/deepseek-v4-pro"
+    native: Final = litellm.model_cost["deepseek/deepseek-v4-pro"]
+    response: Final = ModelResponse(
+        model=model,
+        usage=Usage(
+            prompt_tokens=1000,
+            completion_tokens=10,
+            total_tokens=1010,
+            prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=800),
+        ),
+    )
+
+    cost: Final = completion_cost(completion_response=response, model=model, custom_llm_provider="anthropic")
+
+    assert cost == pytest.approx(
+        200 * native["input_cost_per_token"]
+        + 800 * native["cache_read_input_token_cost"]
+        + 10 * native["output_cost_per_token"]
+    )
 
 
 # ---------------------------------------------------------------------------

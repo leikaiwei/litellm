@@ -25945,6 +25945,7 @@
         "supports_tool_choice": true
     },
     "anthropic/deepseek-v4-pro": {
+        "cache_read_input_token_cost": 4.4e-08,
         "input_cost_per_token": 1.32e-06,
         "input_cost_per_token_cache_hit": 4.4e-08,
         "litellm_provider": "anthropic",
