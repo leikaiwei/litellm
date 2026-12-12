@@ -6,6 +6,8 @@
 
 **主分支待发布**　2026-12-12 在 `6c6b5ff811e` 补齐 `anthropic/deepseek-v4-pro` 的缓存读取单价。上述镜像仍使用旧目录。外置插件、用量服务脚本和宿主机定时任务独立部署，不能从镜像标签推断它们的版本。
 
+**外部组件已同步**　同日将生产使用的[准入插件](local_guardrails/README.md#request_admission-请求上下文准入)和[30 天正文清理](scripts/spend_log_body_retention.md)同步至 `main`，保留两条维护分支的提交历史。本次没有更换生产文件或发布镜像。下次同步上游时，从包含这两项的主分支开始，按[升级核对步骤](#下次同步)一起验收。
+
 [现存补丁](#现存补丁) · [外部组件](#外部组件) · [已移除的补丁](#已移除的补丁) · [同步与发布记录](#同步与发布记录) · [下次同步](#下次同步)
 
 ## 现存补丁
@@ -70,7 +72,7 @@ Chat 转换器移除 `function.parameters` 顶层的 `custom` 元数据，递归
 
 ## 外部组件
 
-**[请求上下文准入](local_guardrails/README.md#request_admission-请求上下文准入)**　仓库版在候选过滤和异步发送前检查 Chat、Messages、Responses，使用部署输入上限。Claude 普通请求以 `500000` 为远程复核触发线，可复用可信用量。加密 thinking、不可核验的历史和明确的上游超限另有处理。触发线与拒绝上限不同，单个部署被拒仍可走既有 fallback。[上游 #49764](https://github.com/BerriAI/litellm/pull/49764) 已按部署选择 tokenizer，仍不等于这套严格准入策略。
+**[请求上下文准入](local_guardrails/README.md#request_admission-请求上下文准入)**　在候选过滤和异步发送前检查 Chat、Messages、Responses，使用部署输入上限。Claude 普通请求以 `500000` 为远程复核触发线，可复用可信用量。加密 thinking、不可核验的历史和明确的上游超限另有处理。远程计数单次限时 120 秒，超时或指定临时错误最多重试一次。部署的 `model_info.skip_remote_count_tokens=true` 可跳过远程计数，本地输入上限仍生效。触发线与拒绝上限不同，单个部署被拒仍可走既有 fallback。[上游 #49764](https://github.com/BerriAI/litellm/pull/49764) 已按部署选择 tokenizer，仍不等于这套严格准入策略。
 
 **[其他插件](local_guardrails/README.md)**　`parameter_compatibility` 按模型组拦截 `thinking.display=updates`。`local_content_policy`、`vision_to_text`、`kiro_session_affinity`、`thinking_switch`、`error_sanitizer` 分别负责内容规则、识图、会话亲和、思考开关与错误脱敏。注册和适用范围见[示例配置](local_guardrails/example_config.yaml)及各节说明。
 
@@ -103,6 +105,7 @@ Chat 转换器移除 `function.parameters` 顶层的 `custom` 元数据，递归
 
 ### 已撤回或迁移
 
+- ~~**Claude 远程计数固定 30 秒或按图片大小延长**~~　`ec2296a6bcd` 曾按图片大小延长。现行插件统一为每次 120 秒，图片编码大小只用于诊断。
 - ~~**正文清理定时任务沿用 90 天模板**~~　2026-11-22 切表后改为 30 天。旧目录单独保留，脚本独立运行的默认值仍为 90 天。
 - ~~**Python 价格目录补缺**~~　1.113.1 移除 `get_model_cost_map.py` 旧实现及对应测试。补缺策略迁到 Rust，仍需维护。
 - ~~**Claude 每轮生成前无条件远程计数**~~　`1fe2691bfa1` 取消逐次调用。~~仅本地检查~~ 随后由 `af0c9b74b36` 改为按阈值复核，~~700000 触发线~~ 在 `7115053d9da` 降为 500000。
@@ -129,7 +132,7 @@ Chat 转换器移除 `function.parameters` 顶层的 `custom` 元数据，递归
 <details>
 <summary>历史镜像、插件变更和验收范围</summary>
 
-**1.110.2**　镜像 `leikaiwei/litellm@sha256:64ad8228d4b35f23b9499c22c0d356494d6fe07445c1b96b881604ce1a65e51f`。新账本替换旧表及枚举，不能只回退镜像。11-21 开启 `latest_turn`，普通 Chat 精简为最后一轮可保留内容。11-22 的换表中断 469 秒，与代理升级分开统计。旧表已退役。同步启用有切表下界的 30 天正文清理。11-27 [图片计数时限调整](https://github.com/leikaiwei/litellm/commit/ec2296a6bcd215b70cc1c5456385cb5abcc78353)单独部署，之后现场插件又有调整，未随主分支发版。
+**1.110.2**　镜像 `leikaiwei/litellm@sha256:64ad8228d4b35f23b9499c22c0d356494d6fe07445c1b96b881604ce1a65e51f`。新账本替换旧表及枚举，不能只回退镜像。11-21 开启 `latest_turn`，普通 Chat 精简为最后一轮可保留内容。11-22 的换表中断 469 秒，与代理升级分开统计。旧表已退役。同步启用有切表下界的 30 天正文清理。11-27 [图片计数时限调整](https://github.com/leikaiwei/litellm/commit/ec2296a6bcd215b70cc1c5456385cb5abcc78353)单独部署。之后现场插件增加按部署选择计数方式、统一超时和错误分流，12-12 一并同步回主分支。
 
 **1.109.0**　镜像 `leikaiwei/litellm@sha256:d533be118fdf405b127ced8c87e3bbe76e57f9c37849a3588a94a90dc63f2ef2`。当时六个 Claude 部署的输入上限统一为 950000，隔离计数用例验证 949999 放行、950000 拒绝。11-13 至 11-15 仅替换外部插件，先取消逐次远程计数，再引入阈值复核与可信用量复用。曾有请求本地估算 524451、远程计数 776998、生成端实际报告 1003389，故触发线无法单独保证准确。11-15 切换后核对回调、哈希和限额，未另发付费请求。
 
@@ -154,6 +157,20 @@ git log --all -i --grep='补丁\|回移\|撤回\|cache\|token.counter\|budget.wi
 ```
 
 按文件与入口核对候选提交的 diff 和祖先关系。稳定分支回移可能更换提交号，需对照目标标签源码。发现同义实现时，把同一回归用例放到上游和 fork 分别跑，再决定保留哪一段。检查重复定义、调用点和参数白名单。移除时把对应部分移入删除线清单，注明版本、上游依据及保留的测试。
+
+`1.113.1` 升级时两个独立分支均未合入，验收使用了现场文件。下次升级先记录同步前的 `main` 提交，合并后在候选分支核对祖先关系与文件内容。下例在同步上游前设置 `before`，其余命令在合并后执行。
+
+```bash
+before=$(git rev-parse main)
+git merge-base --is-ancestor "$before" HEAD
+git merge-base --is-ancestor a2a61ac66fc HEAD
+git merge-base --is-ancestor b1156a32d4a HEAD
+git diff --exit-code "$before" HEAD -- local_guardrails/request_admission.py \
+  scripts/initialize_retention.py scripts/spend_log_body_retention.py \
+  scripts/litellm-spend-log-body-retention.service scripts/litellm-spend-log-body-retention.timer
+```
+
+发现差异时逐项检查兼容性改动，不能直接用旧标签覆盖。以最终发布源码对照现场哈希，重跑[准入回归](local_guardrails/README.md#远程复核与本地计数)和[独立库清理回归](scripts/spend_log_body_retention.md#测试)。确认插件实际加载，保留清理窗口、状态和审计文件。业务镜像不负责分发这些文件。
 
 价格目录、插件和镜像分别核对。重新编译内置目录，比较包内文件、挂载文件和独立分支。按校验结果分别记录源码、构建、部署与回滚状态，发布后再补实际中断、迁移和业务验收结果。
 

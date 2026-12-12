@@ -677,11 +677,36 @@ v1.113.1 的 [`_failure_fields_to_lift`](../litellm/proxy/utils.py) 还会填入
 
 ## request_admission 请求上下文准入
 
-**v1.113.1-fork 与外部挂载**　仓库版 [`request_admission.py`](request_admission.py) 中
-`_send_count` 的总时限为 30 秒，插件本身不重试。2026-11-27 的图片计数时限调整
-（`ec2296a6bcd`，部署记录 `b1156a32d4a`）只在 `litellm_image_precheck` 分支，不在这个标签中。
-2026-12-11 升级保留了单独维护的站点版，计数时限、重试、错误处理和按部署选择计数方式均有差异。
-切换或回滚时应保留与现场配置配套的文件，分别记录镜像 digest 和挂载文件哈希。下面说明仓库版行为。
+**2026-12-12 同步外部挂载**　主分支的 [`request_admission.py`](request_admission.py) 已与
+12 月 11 日升级时保留的现场文件对齐。本次只同步仓库，未更换镜像或重启服务。
+切换和回滚时分别核对镜像 digest、挂载文件哈希和部署的 `model_info`。
+
+~~**所有计数请求最多等待 30 秒且不重试**~~　这是 `v1.113.1-fork` 标签中的旧脚本。
+~~**按图片编码大小在 30 至 120 秒之间调整时限**~~　2026-11-27 在 `litellm_image_precheck` 分支单独部署
+（`ec2296a6bcd`，验收记录 `b1156a32d4a`）。现行版统一使用 120 秒时限，图片编码大小只用于失败日志。
+
+### 远程复核与本地计数
+
+默认按下文阈值复核。对于没有远程计数接口的 Claude 部署，可在该部署的 `model_info`
+显式设置 `skip_remote_count_tokens: true`。仅布尔值 `true` 生效，同组其他部署保持原策略。
+本地计数达到输入上限时，候选筛选和发送前检查都会拒绝该部署。图片校验和通用的不可核验
+输入检查仍然生效。该部署不再进入 Claude 专属的远程复核、加密 thinking 复核和真实用量复用，
+也不执行这个分支对 `container`、Chat `extra_body` 和原生 Responses 的额外限制。
+本地估算可能低于实际输入。此选项不改变客户端主动调用的计数端点。
+
+远程 `count_tokens` 每次尝试总时限 120 秒，建连、等待连接池各限 30 秒。插件只对
+`TimeoutError` 和 HTTP 408、500、502、503、504 等待 1 秒后重试一次。
+计数失败不会向当前部署发送生成请求，后续是否重试或降级由 Router 原有策略决定。
+
+| 最终计数结果 | 插件交给 Router 的错误 |
+|---|---|
+| 400 且 JSON 中有非空字符串 `error.message` | `BadRequestError`，保留去除首尾空白的错误消息 |
+| 429 | `RateLimitError`，计数插件不重试 |
+| `TimeoutError` 或 5xx | `ServiceUnavailableError`，只有上面列出的瞬时错误会先重试 |
+| 408 重试后仍失败、其余上游错误或无效计数 | `BadRequestError`，提示计数失败 |
+| 有效计数达到部署上限 | `ContextWindowExceededError`，提示压缩历史 |
+
+### 准入规则与历史
 
 ~~**Router 核心请求准入和错误路径补丁**~~　2026-11-06 在 `db202571ce2` 撤回 `27e276c5112` 和
 `0d923ebc042`。11 月 7 日改用 `f57b04e9710` 的外部回调，`0b852acb03f` 补齐非聊天请求边界。
@@ -690,7 +715,7 @@ v1.113.1 的 [`_failure_fields_to_lift`](../litellm/proxy/utils.py) 还会填入
 ~~`700000`~~（11 月 14 日的 `af0c9b74b36`）降到 `500000`。此次只修改外部插件，已有部署
 输入限额、CPA 改写和 fallback 配置不变，不需要构建核心镜像
 
-Claude Opus、Sonnet、Haiku 每轮先检查可复用的真实用量和计数记录。本地达到 500000，
+启用远程复核的 Claude Opus、Sonnet、Haiku 每轮先检查可复用的真实用量和计数记录。本地达到 500000，
 包含签名 thinking 或 redacted thinking，且没有可复用真实用量时，直接提示压缩，不调用
 计数或生成接口。已有较低远程计数缓存不算真实用量，不能绕过此规则。用户已选择这一
 更严格策略，接受部分未达到供应商上限的请求提前被拦
@@ -781,7 +806,7 @@ Rerank、音频转写和 evaluation，避免 Router 内部占位消息误触发�
 输入上限优先使用部署已有 `model_info.max_input_tokens`，未声明时查现有模型目录。没有可解析
 正数上限的自定义模型被排除，所有候选都缺上限时返回配置错误，首次启用前应补齐该字段。
 唯一例外是内部固定响应 provider `claude_code_review_allow/allow`，不按价格为零豁免普通模型。
-非 Claude 或低于远程触发线的候选，在本地估算等于或超过上限时被排除。需要远程复核的
+仅本地计数或低于远程触发线的候选，在本地估算等于或超过上限时被排除。需要远程复核的
 Claude 候选保留到选定部署后检查；全部候选超限时返回 `ContextWindowExceededError`，保留已有
 `context_window_fallbacks`。例如希望在 100 万处拒绝，可把相应部署的
 `model_info.max_input_tokens` 设为 `1000000`，不需要改变供应商模型目录
@@ -843,7 +868,7 @@ tokenizer 首次加载遵循 LiteLLM 既有配置。若部署要求禁止 Huggin
 `litellm_settings.disable_hf_tokenizer_download: true`，但这会让相关模型回落到通用 tokenizer，
 需要接受估算精度变化。本插件不临时改动进程级 tokenizer 开关，也不发起模型生成请求
 
-Claude 的非空 `container` 隐藏上下文仍无法本地核验，继续拒绝。Claude Chat 的非空
+启用远程复核时，Claude 的非空 `container` 隐藏上下文无法本地核验，继续拒绝。Claude Chat 的非空
 `extra_body` 也继续拒绝，应使用原生 Messages 或顶层参数，避免无法读取的输入绕过本地检查
 
 ### Opus、Sonnet、Haiku 逐请求上游计数历史
@@ -1009,7 +1034,10 @@ Messages、Chat、Responses，验证普通小请求不调用计数，
 500000 边界的未知加密历史直接拒绝，低远程缓存不能绕过真实用量保护。普通和流式 Messages
 验证安全基准跨过触发线仍可续用、缓存读写输入与输出完整计入、并发迟到的高用量不被低计数
 覆盖，以及上游明确超限后阻止重复请求、压缩后恢复。计数失败或超过上限不发送该部署生成。
-模拟 provider 验证被拒请求没有到达后端，不代表真实供应商精确计数已经通过验收
+
+2026-12-12 补充回环测试，验证服务恢复后只生成一次、失败时的计数次数与异常类型，
+以及只做本地计数的部署仍遵守输入上限。36 项定向回归在旧版失败 24 项，同步后全部通过，
+完整准入测试 206 项通过。慢请求使用模拟时钟，所有上游请求均发往本机测试服务，未验收真实供应商的计数精度。
 
 2026-11-15 上线前的 755 项插件回归通过，其中准入回归 186 项，修改文件 Ruff 与
 Basedpyright 检查通过。新增行为已分别在旧实现复现失败，逐轮配置 beta 也做了旧发送函数

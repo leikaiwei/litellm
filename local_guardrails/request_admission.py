@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from io import BytesIO
 from itertools import accumulate
+from time import monotonic
 from typing import Final, Literal, cast
 
 import httpx
@@ -41,7 +42,7 @@ from litellm.litellm_core_utils.token_counter import (
     token_counter,  # pyright: ignore[reportUnknownVariableType]  # 上游 custom_tokenizer 包含裸 dict
 )
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
-from litellm.llms.anthropic.common_utils import AnthropicModelInfo, merge_anthropic_beta_headers
+from litellm.llms.anthropic.common_utils import AnthropicError, AnthropicModelInfo, merge_anthropic_beta_headers
 from litellm.llms.anthropic.count_tokens.handler import AnthropicCountTokensHandler
 from litellm.llms.anthropic.count_tokens.transformation import COUNT_TOKEN_OPTION_NAMES
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
@@ -80,6 +81,18 @@ _REMOTE_THRESHOLD: Final = 500_000
 _RECHECK_MARGIN: Final = 50_000
 _MAX_LOCAL_INCREMENT: Final = 20_000
 _CACHE_TTL: Final = 300
+# 上游 count_tokens 单次总超时（秒），覆盖大图与长文本跨境上传场景
+_COUNT_TIMEOUT_SECONDS: Final = 120
+# 建连与连接池等待超时（秒），避免建连异常时长时间空等
+_COUNT_CONNECT_TIMEOUT_SECONDS: Final = 30
+# 上游计数遇到瞬时超时或 5xx 时的自动重试次数（不含首次）
+_COUNT_MAX_RETRIES: Final = 1
+# 重试前短暂退避（秒）
+_COUNT_RETRY_DELAY_SECONDS: Final = 1.0
+# 允许自动重试的上游临时异常状态码（不重试 400/429 等确定性或限流错误）
+_COUNT_RETRYABLE_STATUS_CODES: Final = frozenset((408, 500, 502, 503, 504))
+_MAX_IMAGE_COUNT_SECONDS: Final = 120
+_IMAGE_UPLOAD_BYTES_PER_SECOND: Final = 128 * 1024
 _NON_CHAT_MODES: Final = frozenset(
     (
         "embedding",
@@ -124,6 +137,8 @@ class Candidate:
     model: str
     limit: int | None
     local_response: bool = False
+    # 部署显式跳过 Claude 上游远程 count_tokens 时置 True（如无官方计数接口的 Kiro 渠道）
+    skip_remote_count: bool = False
 
     @property
     def upstream_model(self) -> str:
@@ -165,15 +180,21 @@ def _candidate(deployment: dict[str, object]) -> Candidate:
     model: Final = declared_model if isinstance(declared_model, str) else ""
     if params.get("model") == "claude_code_review_allow/allow":
         return Candidate(deployment, model, None, True)
+    skip_remote_count: Final = info.get("skip_remote_count_tokens") is True
     explicit: Final = info.get("max_input_tokens")
     if isinstance(explicit, int) and not isinstance(explicit, bool) and explicit > 0:
-        return Candidate(deployment, model, explicit)
+        return Candidate(deployment, model, explicit, skip_remote_count=skip_remote_count)
     try:
         catalog: Final = litellm.get_model_info(model=model)
     except Exception:  # noqa: BLE001  # 自定义模型可能不在目录内，只使用已知的输入上限
-        return Candidate(deployment, model, None)
+        return Candidate(deployment, model, None, skip_remote_count=skip_remote_count)
     maximum: Final = catalog.get("max_input_tokens")
-    return Candidate(deployment, model, maximum if isinstance(maximum, int) and maximum > 0 else None)
+    return Candidate(
+        deployment,
+        model,
+        maximum if isinstance(maximum, int) and maximum > 0 else None,
+        skip_remote_count=skip_remote_count,
+    )
 
 
 def _image_data(block: Mapping[str, object]) -> str | AdmissionProblem | None:
@@ -370,6 +391,34 @@ def _is_claude(model: str) -> bool:
     return model.removeprefix("anthropic/").startswith(("claude-opus-", "claude-sonnet-", "claude-haiku-"))
 
 
+def _uses_remote_claude_count(candidate: Candidate) -> bool:
+    """判断当前部署是否需要走 Claude 上游 count_tokens 远程复核。"""
+    return _is_claude(candidate.upstream_model) and not candidate.skip_remote_count
+
+
+def _upstream_400_message(error: Exception) -> str | None:
+    """提取上游 count_tokens 返回的明确 400 业务错误原文（标准 Anthropic JSON 错误体）。"""
+    if not isinstance(error, AnthropicError) or error.status_code != 400:
+        return None
+    raw: Final = str(error.message or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed: Final = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    err_obj: Final = parsed.get("error")
+    if not isinstance(err_obj, Mapping):
+        return None
+    message: Final = err_obj.get("message")
+    if not isinstance(message, str):
+        return None
+    cleaned: Final = message.strip()
+    return cleaned or None
+
+
 def _prepare_claude_chat(
     data: Mapping[str, object],
     model: str,
@@ -486,7 +535,27 @@ async def _prepare_claude(data: Mapping[str, object], call_type: CallTypes) -> P
     return PreparedClaudeRequest(model, base, _HEADERS.validate_python(validated_headers), body, cacheable)
 
 
-async def _send_count(prepared: PreparedClaudeRequest) -> int:
+def _inline_image_bytes(content: JsonValue) -> int:
+    if isinstance(content, list):
+        return sum(_inline_image_bytes(item) for item in content)
+    if not isinstance(content, dict):
+        return 0
+    if content.get("type") == "image":
+        source: Final = content.get("source")
+        if isinstance(source, dict) and source.get("type") == "base64" and isinstance(data := source.get("data"), str):
+            return len(data)
+        return 0
+    return _inline_image_bytes(content.get("content"))
+
+
+def _should_retry_count_error(error: TimeoutError | AnthropicError) -> bool:
+    # 仅对超时及 408/5xx 临时错误重试，避免对 400/429 等错误无效放大请求
+    if isinstance(error, TimeoutError):
+        return True
+    return error.status_code in _COUNT_RETRYABLE_STATUS_CODES
+
+
+async def _send_count(prepared: PreparedClaudeRequest, call_id: str | None) -> int:
     body: Final = prepared.body
     messages: Final = _JSON_MESSAGES.validate_python(body.get("messages"))
     headers: Final = {key.lower(): value for key, value in prepared.headers.items() if key.lower() != "content-type"}
@@ -500,17 +569,54 @@ async def _send_count(prepared: PreparedClaudeRequest) -> int:
         if messages_carry_output_config(messages)
         else headers
     )
-    async with asyncio.timeout(30):
-        response: Final = await AnthropicCountTokensHandler().handle_count_tokens_request(
-            model=prepared.model,
-            messages=messages,
-            auth_header=count_headers,
-            api_base=prepared.api_base,
-            timeout=30,
-            tools=_JSON_MESSAGES.validate_python(body["tools"]) if body.get("tools") is not None else None,
-            system=body.get("system"),
-            optional_params={key: body[key] for key in COUNT_TOKEN_OPTION_NAMES if key in body},
-        )
+    image_bytes: Final = _inline_image_bytes(body.get("messages"))
+    # 统一使用 120s 单次超时，避免跨境大载荷上传或拥塞时过早中断
+    timeout_seconds: Final = _COUNT_TIMEOUT_SECONDS
+    tools: Final = _JSON_MESSAGES.validate_python(body["tools"]) if body.get("tools") is not None else None
+    optional_params: Final = {key: body[key] for key in COUNT_TOKEN_OPTION_NAMES if key in body}
+    total_attempts: Final = 1 + _COUNT_MAX_RETRIES
+    response: dict[str, JsonValue] | None = None
+
+    for attempt in range(1, total_attempts + 1):
+        started = monotonic()
+        try:
+            async with asyncio.timeout(timeout_seconds):
+                response = await AnthropicCountTokensHandler().handle_count_tokens_request(
+                    model=prepared.model,
+                    messages=messages,
+                    auth_header=count_headers,
+                    api_base=prepared.api_base,
+                    timeout=httpx.Timeout(
+                        timeout_seconds,
+                        connect=_COUNT_CONNECT_TIMEOUT_SECONDS,
+                        pool=_COUNT_CONNECT_TIMEOUT_SECONDS,
+                    ),
+                    tools=tools,
+                    system=body.get("system"),
+                    optional_params=optional_params,
+                )
+            break
+        except (TimeoutError, AnthropicError) as error:
+            status_code = error.status_code if isinstance(error, AnthropicError) else None
+            will_retry = attempt < total_attempts and _should_retry_count_error(error)
+            verbose_proxy_logger.warning(
+                "Claude 上游计数失败，请求=%s，尝试=%d/%d，图片编码=%d 字节，耗时=%.1f 秒，时限=%d 秒，异常=%s，状态=%s%s",
+                call_id,
+                attempt,
+                total_attempts,
+                image_bytes,
+                monotonic() - started,
+                timeout_seconds,
+                type(error).__name__,
+                status_code,
+                "，即将自动重试" if will_retry else "",
+            )
+            if not will_retry:
+                raise
+            await asyncio.sleep(_COUNT_RETRY_DELAY_SECONDS)
+
+    if response is None:
+        raise ValueError("Claude 上游未返回有效响应")
     count: Final = response.get("input_tokens")
     if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
         raise ValueError("Claude 上游未返回有效 input_tokens")
@@ -553,7 +659,7 @@ def _admit(
         candidate.deployment
         for candidate in bounded
         if candidate.local_response
-        or (_is_claude(candidate.upstream_model) and cast(int, counts[candidate.model]) >= _REMOTE_THRESHOLD)
+        or (_uses_remote_claude_count(candidate) and cast(int, counts[candidate.model]) >= _REMOTE_THRESHOLD)
         or (candidate.limit is not None and cast(int, counts[candidate.model]) < candidate.limit)
     ]
     if candidates and not allowed:
@@ -874,6 +980,7 @@ class RequestAdmission(CustomLogger):
         self, data: Mapping[str, object], call_type: CallTypes, candidate: Candidate, local_tokens: int
     ) -> None:
         prepared: Final = await _prepare_claude(data, call_type)
+        call_id: Final = data.get("litellm_call_id")
         body: Final = prepared.body
         fingerprints: Final = await offload_token_count(_fingerprints)(body)
         scope: Final = _count_scope(data, prepared, candidate.model, call_type)
@@ -890,7 +997,7 @@ class RequestAdmission(CustomLogger):
             if local_tokens >= _REMOTE_THRESHOLD and hidden_thinking and (reused is None or reused.source != "usage"):
                 verbose_proxy_logger.info(
                     "Claude 加密历史缺少可信用量，请求=%s，本地=%s，已拒绝",
-                    data.get("litellm_call_id"),
+                    call_id,
                     local_tokens,
                 )
                 raise litellm.ContextWindowExceededError(
@@ -908,7 +1015,7 @@ class RequestAdmission(CustomLogger):
                 if reused is not None and use_record
                 else local_tokens
                 if not needs_remote
-                else await _send_count(prepared)
+                else await _send_count(prepared, call_id if isinstance(call_id, str) else None)
                 if self._claude_counter is None
                 else await self._claude_counter(data, call_type)
             )
@@ -930,7 +1037,7 @@ class RequestAdmission(CustomLogger):
         if source != "local":
             verbose_proxy_logger.info(
                 "Claude 上下文预检，请求=%s，本地=%s，核验=%s，来源=%s，拒绝=%s",
-                data.get("litellm_call_id"),
+                call_id,
                 local_tokens,
                 count,
                 source,
@@ -991,7 +1098,7 @@ class RequestAdmission(CustomLogger):
             self._local_counter,
             known_counts={candidate.model: count} if count is not None else {},
         )
-        if not _is_claude(candidate.upstream_model):
+        if not _uses_remote_claude_count(candidate):
             return None
         if kwargs.get("container") or _mapping(kwargs.get("extra_body")).get("container"):
             _raise_invalid(
@@ -1033,6 +1140,30 @@ class RequestAdmission(CustomLogger):
         except litellm.ContextWindowExceededError:
             raise
         except Exception as error:  # noqa: BLE001  # 远程复核失败不能使用低估值继续发送
+            # 上游 count_tokens 返回 429 限流/配额冷却时抛出可回退 RateLimitError，交由 Router 无缝 fallback 至 Kiro
+            if isinstance(error, AnthropicError) and error.status_code == 429:
+                raise litellm.RateLimitError(
+                    message=str(error.message or "Claude upstream count_tokens rate limited"),
+                    llm_provider="anthropic",
+                    model=candidate.model,
+                    headers=dict(error.headers) if error.headers else None,
+                )
+            # 上游 count_tokens 返回 5xx 或超时时抛出可回退 ServiceUnavailableError，交由 Router 无缝 fallback 至 Kiro
+            if isinstance(error, TimeoutError) or (isinstance(error, AnthropicError) and error.status_code >= 500):
+                raise litellm.ServiceUnavailableError(
+                    message=f"Claude upstream count_tokens unavailable ({type(error).__name__})",
+                    llm_provider="anthropic",
+                    model=candidate.model,
+                )
+            # 上游 count_tokens 返回明确 400 业务错误（如 [ERR-4003]）时直接透传原话，避免误报“上游计数失败，请稍后重试”
+            upstream_message: Final = _upstream_400_message(error)
+            if upstream_message is not None:
+                raise litellm.BadRequestError(
+                    message=upstream_message,
+                    model=candidate.model,
+                    llm_provider="anthropic",
+                    body={"type": "invalid_request_error", "message": upstream_message},
+                )
             _raise_invalid(
                 AdmissionProblem(
                     "count_tokens", f"Claude 上游计数失败（{type(error).__name__}），请求未发送，请稍后重试", False

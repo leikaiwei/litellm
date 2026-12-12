@@ -1234,7 +1234,7 @@ class HybridTransport:
                 self.count_status,
                 json={"input_tokens": self.remote_tokens}
                 if self.count_status == 200
-                else {"error": {"type": "overloaded_error", "message": "计数服务不可用"}},
+                else {"error": {"type": "overloaded_error", "message": "Counting temporarily unavailable"}},
             )
         assert request.url.path == "/v1/messages"
         body: Final = TypeAdapter(dict[str, object]).validate_json(request.content)
@@ -1372,10 +1372,26 @@ async def test_hybrid_real_router_counts_the_generation_payload_before_sending(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("remote_tokens, count_status", ((950_000, 200), (800_000, 503), (0, 200)))
+@pytest.mark.parametrize(
+    "remote_tokens,count_status,expected_error,attempts",
+    (
+        (950_000, 200, litellm.ContextWindowExceededError, 1),
+        (0, 200, litellm.BadRequestError, 1),
+        (800_000, 400, litellm.BadRequestError, 1),
+        (800_000, 408, litellm.BadRequestError, 2),
+        (800_000, 429, litellm.RateLimitError, 1),
+        (800_000, 503, litellm.ServiceUnavailableError, 2),
+        (800_000, 529, litellm.ServiceUnavailableError, 1),
+    ),
+)
 @pytest.mark.parametrize("stream", (False, True))
 async def test_hybrid_real_router_never_generates_after_failed_or_excessive_count(
-    monkeypatch: pytest.MonkeyPatch, remote_tokens: int, count_status: int, stream: bool
+    monkeypatch: pytest.MonkeyPatch,
+    remote_tokens: int,
+    count_status: int,
+    expected_error: type[Exception],
+    attempts: int,
+    stream: bool,
 ) -> None:
     transport: Final = HybridTransport(remote_tokens=remote_tokens, count_status=count_status)
     server: Final = await _serve_claude(monkeypatch, transport)
@@ -1384,13 +1400,115 @@ async def test_hybrid_real_router_never_generates_after_failed_or_excessive_coun
     monkeypatch.setattr(litellm, "callbacks", [hook])
     router: Final = litellm.Router(model_list=[_claude_deployment(limit=950_000)], num_retries=0)
     try:
-        with pytest.raises(litellm.BadRequestError):
+        message: Final = "Counting temporarily unavailable" if count_status in (400, 429) else None
+        with pytest.raises(expected_error, match=message):
             await _hybrid_router_request(router, "messages", stream)
-        assert transport.requests
-        assert all(request.url.path == "/v1/messages/count_tokens" for request in transport.requests)
+        assert tuple(request.url.path for request in transport.requests) == ("/v1/messages/count_tokens",) * attempts
     finally:
         router.reset()
         await server.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", (408, 500, 502, 503, 504))
+async def test_hybrid_transient_count_failure_recovers_before_one_generation(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    transport: Final = HybridTransport()
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        response: Final = transport(request)
+        if len(transport.requests) == 1:
+            return httpx.Response(status, json={"error": {"message": "Retry counting"}})
+        return response
+
+    server: Final = await _serve_claude(monkeypatch, upstream)
+    hook: Final = RequestAdmission(local_counter=HybridCounter().local_count, cache=DualCache())
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    router: Final = litellm.Router(model_list=[_claude_deployment(limit=950_000)], num_retries=0)
+    try:
+        await _hybrid_router_request(router, "messages", False)
+        first, retry, generation = transport.requests
+        assert first.url.path == retry.url.path == "/v1/messages/count_tokens"
+        assert first.content == retry.content
+        assert generation.url.path == "/v1/messages"
+    finally:
+        router.reset()
+        await server.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("elapsed", (90, 130))
+async def test_hybrid_slow_count_has_a_fresh_deadline_per_attempt(
+    monkeypatch: pytest.MonkeyPatch, elapsed: int
+) -> None:
+    transport: Final = HybridTransport()
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        response: Final = transport(request)
+        await asyncio.sleep(0.001)
+        return response
+
+    server: Final = await _serve_claude(monkeypatch, upstream)
+    hook: Final = RequestAdmission(local_counter=HybridCounter().local_count, cache=DualCache())
+    image: Final = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": _png()}}
+    request: Final = _hybrid_request(messages=[{"role": "user", "content": [image]}])
+    loop: Final = asyncio.get_running_loop()
+    now: Final = loop.time
+    monkeypatch.setattr(loop, "time", lambda: now() + elapsed * len(transport.requests))
+    try:
+        if elapsed < 120:
+            await hook.async_pre_call_deployment_hook(request, CallTypes.aanthropic_messages)
+            assert len(transport.requests) == 1
+        else:
+            with pytest.raises(litellm.ServiceUnavailableError):
+                await hook.async_pre_call_deployment_hook(request, CallTypes.aanthropic_messages)
+            assert len(transport.requests) == 2
+    finally:
+        await server.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("local_tokens", (700_000, 950_000))
+async def test_claude_local_only_deployment_enforces_budget_without_counting_remotely(
+    monkeypatch: pytest.MonkeyPatch, local_tokens: int
+) -> None:
+    transport: Final = HybridTransport()
+    server: Final = await _serve_claude(monkeypatch, transport)
+    hook: Final = RequestAdmission(
+        local_counter=HybridCounter(local_tokens=local_tokens).local_count, cache=DualCache()
+    )
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    deployment: Final[dict[str, object]] = {
+        **_claude_deployment(),
+        "model_info": {"id": "local-only", "max_input_tokens": 950_000, "skip_remote_count_tokens": True},
+    }
+    router: Final = litellm.Router(model_list=[deployment], num_retries=0)
+    try:
+        if local_tokens < 950_000:
+            await _hybrid_router_request(router, "messages", False)
+            assert tuple(request.url.path for request in transport.requests) == ("/v1/messages",)
+        else:
+            with pytest.raises(litellm.ContextWindowExceededError):
+                await _hybrid_router_request(router, "messages", False)
+            assert not transport.requests
+    finally:
+        router.reset()
+        await server.close()
+
+
+@pytest.mark.asyncio
+async def test_hybrid_mixed_group_filters_over_limit_local_only_deployments_before_selection() -> None:
+    hook: Final = RequestAdmission(local_counter=HybridCounter(local_tokens=950_000).local_count)
+    remote: Final = _claude_deployment(limit=950_000)
+    local: Final[dict[str, object]] = {
+        **remote,
+        "model_info": {"id": "local-only", "max_input_tokens": 950_000, "skip_remote_count_tokens": True},
+    }
+    accepted: Final = await hook.async_filter_deployments(
+        "claude-fixture", [local, remote], _messages(), _hybrid_request()
+    )
+    assert accepted == [remote]
 
 
 async def _hybrid_native_payload(response: object, stream: bool, allow_incomplete: bool = False) -> dict[str, object]:
@@ -1872,9 +1990,13 @@ async def test_hybrid_unknown_hidden_history_requires_remote_count_below_local_t
         if accepted:
             await _hybrid_native_round(router, history, stream)
         else:
-            with pytest.raises(litellm.BadRequestError, match="count_tokens|compact"):
+            error: Final = (
+                litellm.ServiceUnavailableError if count_status == 503 else litellm.ContextWindowExceededError
+            )
+            with pytest.raises(error, match="count_tokens|compact"):
                 await _hybrid_native_round(router, history, stream)
-        assert sum(request.url.path == "/v1/messages/count_tokens" for request in transport.requests) == 1
+        attempts: Final = 2 if count_status == 503 else 1
+        assert sum(request.url.path == "/v1/messages/count_tokens" for request in transport.requests) == attempts
         assert sum(request.url.path == "/v1/messages" for request in transport.requests) == int(accepted)
     finally:
         router.reset()
