@@ -17,7 +17,21 @@ This guide provides instructions for building and running the LiteLLM applicatio
 
 本 fork 的 GitHub Actions 从发布标签检出源码，使用仓库根目录作为构建上下文，Dockerfile 位于 `litellm/deploy/docker/Dockerfile`。工作流构建一次 `linux/amd64` 镜像，将同一镜像推送到 GHCR 和已配置凭据的 Docker Hub。
 
-发布 GitHub Release 或手动触发 `docker_release_auto.yml` 时使用版本标签。生产主代理和 usage-api 按镜像 digest 部署。
+发布 GitHub Release 或手动触发 [`docker_release_auto.yml`](../../../.github/workflows/docker_release_auto.yml) 时使用版本标签。只推送 Git tag 不会触发此工作流。发布前核对所选标签的提交，发布后核对实际推送的仓库、平台和 digest。主代理和 usage-api 使用同一固定 digest，分别检查两个服务的镜像引用与外部挂载。
+
+修改主价格目录后重建 Rust 扩展。用候选镜像的运行用户检查包内补丁、内置价格表和挂载文件的可读性。下例从仓库根目录运行，`IMAGE` 指向已拉取的候选 digest，`TAG` 指向对应的源码标签。
+
+```bash
+expected=$(git show "${TAG:?}:model_prices_and_context_window.json" | shasum -a 256 | cut -d' ' -f1)
+docker run --rm --network none --entrypoint python -e LITELLM_LOCAL_MODEL_COST_MAP=True \
+  "${IMAGE:?}" -c 'import hashlib, sys
+from litellm.rust_bridge import _native
+from PIL import Image
+assert hashlib.sha256(_native.bundled_model_cost_map()).hexdigest() == sys.argv[1]
+print("内置价格目录与发布标签一致")' "$expected"
+```
+
+这一步只检查内置目录与 Pillow 导入。镜像构建另有 PNG 编解码检查。远端目录补缺、费用、插件注册、数据库迁移和真实请求要分别验收。参见[补丁清单和发布记录](../../../README.md#同步与发布记录)。
 
 ## Updating an existing quickstart installation
 

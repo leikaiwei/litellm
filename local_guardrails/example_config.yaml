@@ -9,9 +9,7 @@ model_list:
 
   # 纯文本模型：挂 guardrail，带图请求会被改写成文本
   #
-  # provider 必须写 custom_openai（或 anthropic），不要用 openai/ 前缀：
-  # 写 openai/ 时 /v1/messages 会被路由到 Responses API，litellm 解析响应报 APIError，
-  # 而后端其实正常返回了内容。这与本 guardrail 无关，但会让上线看起来像 guardrail 的问题
+  # 这里的后端只支持 Chat Completions，用 custom_openai，避免默认走 Responses。
   - model_name: deepseek-v4-flash
     litellm_params:
       model: custom_openai/deepseek-v4-flash
@@ -28,7 +26,7 @@ model_list:
       api_base: os.environ/TEXT_MODEL_API_BASE
       api_key: os.environ/TEXT_MODEL_API_KEY
 
-  # 识图侧。vision_model 可以指向一个组，多写几个成员即可负载均衡
+  # 识图组的所有成员都要支持图片，避免挂载 vision-to-text 后重复调用自身。
   - model_name: vision-describer
     litellm_params:
       model: custom_openai/grok-4.5

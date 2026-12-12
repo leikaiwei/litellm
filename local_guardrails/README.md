@@ -1,16 +1,28 @@
 # 本地自定义 guardrail
 
-放在这里的是**不修改 litellm 源码**的外部 guardrail。litellm 原生支持从 config.yaml
-同目录加载自定义 guardrail（`litellm/proxy/types_utils/utils.py` 的 `get_instance_fn`），
-所以升级 / 合并上游时这里零冲突。
+这里维护 6 个 guardrail 模块、2 个 callback 模块和配套策略文件。插件单独挂载，更新镜像不会自动替换它们。
+按 [LiteLLM 的自定义 guardrail 说明](https://docs.litellm.ai/docs/proxy/guardrails/custom_guardrail)
+注册，文件放在配置同目录。[示例配置](example_config.yaml) 只演示部分插件，各节列出独立的注册方式。
 
-跑测试：
+**升级核对（v1.113.1-fork）**　原生 Messages 的部署级 guardrail 依赖 fork 的
+[`CustomGuardrail`](../litellm/integrations/custom_guardrail.py) 补丁。
+Claude 审核还依赖核心配置和 `safeguards`，上下文准入依赖 fork 的
+[`prepare_native_request_body`](../litellm/llms/anthropic/messages/native/utils.py) 和计数选项。
+切换前分别核对镜像、配置和实际挂载文件，在目标镜像中用运行用户加载插件并复验。下文日期均按北京时间。
+
+使用与当前源码配套的 Rust 扩展和代理测试环境，在仓库根目录运行
 
 ```bash
-.venv/bin/python -m pytest local_guardrails/ -q
+LITELLM_LOCAL_MODEL_COST_MAP=True .venv/bin/python -m pytest local_guardrails/ -q
 ```
 
+~~**`tool_result_trailing_text` 在工具结果后补文本**~~　下游已修复 thinking 转换。2026-08-15
+在 `9b6520d687c` 移除插件、测试和示例注册，识图插件只负责图片替换。
+
 ## parameter_compatibility 参数兼容预拦截
+
+~~**在 Router 核心拦截参数并阻止重试、降级**~~　2026-11-11 在 `bc0cbe644d0` 撤回
+`07809f68f9e`，改用 `8eea27217d3` 的外部 guardrail。
 
 独立外部插件，不修改 LiteLLM 核心。针对已确认计数链路不兼容的模型组，在代理 pre_call
 阶段拒绝 `thinking.display=updates`，返回 HTTP 400，参数名为 `thinking.display`。
@@ -19,7 +31,7 @@
 
 这是一条明确配置的渠道限制，不表示 Anthropic 全局不支持 `updates`。只匹配
 `blocked_models` 中的客户端模型组名称，不按 Claude 前缀扩大范围。入口若使用别名，也需
-列出实际进入 pre_call 的别名。当前配置覆盖 CPA 上游的 Sonnet、Opus、Haiku 和 Opus 备用组。
+列出实际进入 pre_call 的别名。2026-11-11 的配置覆盖 CPA 上游的 Sonnet、Opus、Haiku 和 Opus 备用组。
 同组请求即使存在可接受该参数的其他渠道也会拒绝，这是保证路由前零上游调用的取舍。
 其他模型组、`summarized`、`omitted` 和不携带该字段的请求保持不变
 
@@ -59,7 +71,7 @@ guardrails:
 其余五个容器的 ID 和启动时间未变。重启到 healthy 约 42 秒，非 200 探测跨度约 37 秒。
 本次备份与回滚脚本在 `/root/litellm/backup-parameter-scope-20261111T084044Z/`
 
-参数拦截不代表上下文计数已经修复。当前生产 CPA 的 count 与 generation 转换仍存在已知差异，
+参数拦截不代表上下文计数已经修复。当时 CPA 的 count 与 generation 转换仍存在已知差异，
 当次未包含 LiteLLM 外部准入插件的身份头对齐修改，该修改后于 11 月 13 日随 1.109 启用。仅更新此名单不能消除 token 低估，亦未验证
 关闭 CPA cloak 或任意降低上限能可靠解决该问题。本次没有修改计数插件、CPA 或上下文上限
 
@@ -79,12 +91,9 @@ LITELLM_LOCAL_MODEL_COST_MAP=True .venv/bin/python -m pytest local_guardrails/te
 | `zh-abusive-language-filter` | 中文辱骂与人身攻击 | 开启 |
 | `zh-financial-trading-filter` | 可执行金融交易决策与自动交易开发 | 开启 |
 
-注册名直接表达管理员侧用途，便于配置、日志和运维识别；公开拦截响应仍由自定义异常统一脱敏，
-不会带出注册名。实现没有继承
-`ContentFilterGuardrail`：当前 LiteLLM 的原生实现会把 category、keyword、pattern、severity
-等字段放进 `HTTPException.detail`，代理层又会把 dict detail 原样带进下游响应；其中文 keyword
-还使用 `\b`、conditional 只按英文标点切句，无法可靠处理连续中文。独立实现只依赖稳定的
-`CustomGuardrail.apply_guardrail` 接口，升级风险更低，也不需要修改 LiteLLM 核心源码。
+注册名直接表达管理员侧用途，便于配置、日志和运维识别。两个策略共用
+[`LocalContentPolicyGuardrail`](local_content_policy.py)，通过 `CustomGuardrail.apply_guardrail`
+接收输入。中文匹配和拦截响应在插件内处理，公开响应不携带注册名或内部匹配细节。
 
 ### 判定边界
 
@@ -197,9 +206,7 @@ deepseek 收到图片时的两种表现（均已实测）：
 最后一种最危险：DeepSeek 自己把图换成 `[Unsupported Image]`，模型 thinking 里明说
 "无法看到图片内容"，却照样作答、照样计费。用户贴了截图，得到一个看起来合理的错答案。
 
-litellm 与其它网关都没有这个能力：`supports_vision` 全仓只是元数据，唯一按它决策的地方是
-fireworks 直接抛 BadRequestError。Portkey 把媒体预处理列为使用方自己的负担，OpenRouter
-只能按 modality 过滤模型列表，其它自建网关也没有。
+标注 `supports_vision` 不能代替图片转文本。此插件在发送前提取图片、调用识图组并回填描述。
 
 ### 配置
 
@@ -208,17 +215,20 @@ fireworks 直接抛 BadRequestError。Portkey 把媒体预处理列为使用方�
 
 ```yaml
 model_list:
-  - model_name: deepseek-v4-flash
+  - model_name: text-only
     litellm_params:
-      model: openai/deepseek-v4-flash
+      model: custom_openai/text-only
+      custom_llm_provider: custom_openai
       api_base: os.environ/TEXT_MODEL_API_BASE
       api_key: os.environ/TEXT_MODEL_API_KEY
-      guardrails: ["vision-to-text"]     # 只有挂了的模型才生效
+      guardrails: ["vision-to-text"]
 
   - model_name: vision-describer            # 识图侧，换成任意支持视觉的模型
     litellm_params:
-      model: openai/gpt-4o
-      api_key: os.environ/OPENAI_API_KEY
+      model: custom_openai/vision
+      custom_llm_provider: custom_openai
+      api_base: os.environ/VISION_MODEL_API_BASE
+      api_key: os.environ/VISION_MODEL_API_KEY
 
 guardrails:
   - guardrail_name: "vision-to-text"
@@ -234,7 +244,8 @@ guardrails:
 `vision_num_retries`（默认 2）、`cache_ttl_seconds`（默认 3600）、
 `cache_max_entries`（默认 2048）。
 
-`vision_model` 可以直接指向一个负载均衡组（组里成员支持视觉即可），不必是单个部署。
+把示例中的 `text-only` 和 `vision` 换成后端实际模型名。`vision_model` 可以指向一个负载均衡组，
+所有成员都要支持识图，且不能挂 `vision-to-text`，否则识图请求可能再次触发自身。
 
 ### 调用放大防护（2026-08-14 生产事故后加固）
 
@@ -248,7 +259,7 @@ guardrails:
 | 并发去重 | 同一张图的 N 个并发请求 = N 次识图调用（缓存要等第一次返回才写入） | in-flight 去重，同图并发只真打一次 |
 | 并发上限 | `asyncio.gather` 不限并发，一次请求 N 张图就是 N 个同时在飞的调用 | semaphore 限 4 |
 
-两个反直觉的点，改前请先读：
+缓存、并发去重和信号量都属于单个插件实例。多 worker 不共享这三项，缓存过期或被驱逐后会重新识图。
 
 - **缓存不能共用传入的 `cache` 参数**。它是 `user_api_key_cache`，内存层 200 条上限，
   且与 key / team / user 认证条目混住。识图键 TTL 3600 远长于认证键的 60，而
@@ -256,9 +267,8 @@ guardrails:
   50 个认证键在 300 个识图键写入后**全部**被驱逐，迫使每请求回 DB 鉴权），
   同时图片数一旦超 200，识图缓存自身命中率**不是下降而是归零**（250 张图 x 40 轮 =
   10400 次调用，命中率 0.0%）。这两件事都能用可执行脚本复现。
-- **`max_images` 不是控成本的手段，别为省配额调小**。缓存修好之后，一个会话的识图次数
-  只等于**唯一图片数**（与轮数、与这个值都无关），调它几乎不改变成本，只决定模型能看见
-  最近几张。曾经设成 4，结果每轮贴 1 张图的对话从第 5 轮起最早的图就退化成占位文本，
+- **`max_images` 决定保留最近多少张图片**。同一实例的成功缓存有效时，重复图片不再触发调用。
+  曾经设成 4，结果每轮贴 1 张图的对话从第 5 轮起最早的图就退化成占位文本，
   用户回头问"第一张截图里那个报错"时模型已经看不见了。它的定位是防"单次请求塞进几百张图"
   的兜底闸门，取值要偏大（现 32，正常人工会话贴不到这个数，等于不限）。
 - **`max_images` 必须取最近 N 张，不是最早 N 张**。用户当轮刚贴的截图排在 messages 最后；
@@ -273,9 +283,11 @@ guardrails:
 
 ### 只对指定模型生效
 
-guardrail 写在 deployment 的 `litellm_params.guardrails` 上，由
-`_check_and_merge_model_level_guardrails`（`litellm/proxy/utils.py`）合入 metadata。
-所以只有挂了的模型会被改写，多模态模型完全不受干预，客户端无需改动。
+guardrail 写在 deployment 的 `litellm_params.guardrails` 上。代理在选定部署之前通过
+[`check_and_merge_model_level_guardrails`](../litellm/proxy/utils.py) 取同组部署的并集。
+同一组内只要有成员挂了这个 guardrail，直接请求该组时其他成员也可能收到替换后的文本。
+需要保留原图的多模态模型应单独分组。Router 跨组 fallback 不重跑代理的 pre_call，
+由目标部署的 hook 补做检查，fork 在 `23237cc5eb` 中将原生 Messages 纳入该路径。
 
 `default_on` 必须保持 `false`：设成 true 会走 `should_run_guardrail` 的全局分支，
 变成对所有模型常开，正好是不想要的。
@@ -306,11 +318,11 @@ content 里，而嵌在 `tool_result` 自己的 `content` 数组内。只扫顶�
 你知道图没读到；幻觉描述则看起来完全正常。组内重试（`num_retries`，默认 2）保留，它只在同组内
 换部署，能绕开限流或临时不可用的成员。
 
-**prompt caching**：改写前缀会破坏缓存命中，故按 (视觉模型, prompt, 模板, 图片 URL) 的
-sha256 缓存描述文本，保证同图产出逐字节相同。
+**prompt caching**　以视觉模型、prompt、模板、图片 URL 的 SHA-256 作为键缓存描述文本。
+命中时复用相同文本，减少重复改写前缀对缓存的影响。
 
-**防重入**：视觉调用不传 `guardrails`，deployment 级 hook 会在首行早退；SDK 层调用本就不经过
-`ProxyLogging.pre_call_hook`。
+**避免递归调用**　插件调用 `router.acompletion` 时不主动传 `guardrails`。Router 仍可带入
+识图部署自身配置的 guardrail，插件没有额外的递归保护。
 
 ### 实测验证
 
@@ -345,14 +357,14 @@ sha256 缓存描述文本，保证同图产出逐字节相同。
 
 - 视觉调用未设 `max_tokens`。若组内命中推理模型，描述那次调用可能在 reasoning 上多花 token，
   真实用量出来后可按需加上限
-- 超出 `max_images` 的图片保持原样，会原封不动送给纯文本后端并触发 400。
-  默认不限张数，配了才有这个风险
-- 纯文本后端配 `openai/` 前缀时，`/v1/messages` 会被路由到 Responses API，
-  litellm 解析响应报 `APIError`（后端其实返回了正确内容）。与本 guardrail 无关，
-  配成 `custom_openai` 或 `anthropic` 即正常，两者都已实测通过
+- ~~超出 `max_images` 的图片会原样发送，默认不限张数~~　2026-08-14 在 `cdd2eeda831` 改为
+  占位文本，`29c3940b0fd` 将默认值从 4 调到 32。
+- 只支持 Chat Completions 的兼容后端用 `custom_openai`。旧版实测 `openai/` 经 Responses
+  转发时出现过 `APIError`。v1.113.1 的路由还取决于停止序列、工具和部署配置，
+  见 [`_should_route_to_responses_api`](../litellm/llms/anthropic/messages/native/handler.py)。
 
 - **`vision_model` 必须指向一个「每个成员都确认能识图」的组**（已踩，2026-07-30）。
-  fail-open 只在调用**抛异常**时触发；若视觉模型返回 HTTP 200 加一句客气的拒绝
+  调用抛异常或没有返回有效文本时使用失败占位符。若视觉模型返回 HTTP 200 加一句客气的拒绝
   （实测有后端回 "I cannot describe the image..."），那句拒绝会被当成合法描述
   套进 `description_template` 发给下游，**并按 `cache_ttl_seconds` 缓存**，
   整个 TTL 内不再重试，且不打任何 warning。下游模型于是如实回答"看不到图片"。
@@ -371,8 +383,8 @@ sha256 缓存描述文本，保证同图产出逐字节相同。
 
 ## kiro_session_affinity — 会话亲和 header
 
-给发往 kiro-gateway 的请求打一个跨轮次稳定的 `x-kiro-session`，让 kiro 侧 nginx 的
-`hash $http_x_kiro_session consistent` 把同一个对话线程钉在同一个上游账号上。
+给发往 kiro-gateway 的请求添加跨轮次稳定的 `x-kiro-session`。同一会话能否命中同一账号取决于
+下游是否按该头选路。以下沿用最初按此头做一致性哈希的部署示例。
 
 ### 为什么需要
 
@@ -380,7 +392,7 @@ kiro 上游按账号隔离前缀缓存，同一会话落到不同账号要重新
 选路由 kiro 侧 nginx 完成，litellm 这边只负责把 key 稳定带上：本 guardrail 只写 header，
 不选路、不改 messages、不阻断请求。
 
-kiro 那个 model group 必须继续只有一个 deployment 指向 nginx，注册成多个会让两层路由打架。
+示例中每组只用一个 deployment 指向 nginx。若增加多个入口，需分别验证它们对同一会话的选路。
 
 ### 配置
 
@@ -404,8 +416,8 @@ guardrails:
 
 ### 设计要点
 
-**值 = `sha256(litellm_session_id)` 前 16 位 hex。** 不透出 session_id 原值：它源自
-`metadata.user_id`，含用户身份信息，而这个 header 会进 nginx access log。
+插件取会话 ID 的 SHA-256 前 16 位十六进制字符，避免把原值写入下游访问日志。
+已有同名 header 时保留原值，头名匹配不区分大小写。
 
 **刻意只掺 session_id，不掺 system prompt。** 掺 system 的动机是把共享同一 session id 的
 并行 subagent 分到不同账号，但 Claude Code 的 system 是数组，前若干 KB 是所有会话共享的公共
@@ -424,11 +436,8 @@ deployment 级是 fallback 路径上唯一的机会。改成 `return {**data, ..
 **合并而非覆盖已有 headers。** 本钩子跑在 `add_litellm_data_to_request` 之后，直接赋值会
 清掉它注入的 `anthropic-beta` / `anthropic-version`（见上文 DeepSeek Anthropic 兼容链路）。
 
-**没走 `forward_client_headers_to_llm_api` 纯配置方案。** 那条会转发所有 `x-` 开头的头
-（`litellm_pre_call_utils.py` 的 `_get_forwardable_headers` 只排除 `x-stainless`），
-把调用方的 `x-api-key` 一起送上去；而 messages 路径的认证注入是
-`if "x-api-key" not in headers`（`messages/transformation.py:244`），于是真 key 不注入，
-上游拿到一个不认识的 key。
+`forward_client_headers_to_llm_api` 只控制已有请求头的转发，无法从会话 ID 计算上述指纹。
+本插件不需要启用全量头转发。
 
 ### 实测验证
 
@@ -453,31 +462,22 @@ deployment 级是 fallback 路径上唯一的机会。改成 `return {**data, ..
 
 ### 覆盖面：只有能解出会话 id 的客户端才拿到 header
 
-生产实测约 **81%**（2026-08-02，498 个请求）。分界完全按客户端格式走：
+2026-08-02 抽样 498 个请求，约 **81%** 带有亲和头。下表只记录当时的客户端样本。
 
 | 入口 | call_type | header |
 |---|---|---|
 | `/v1/messages` | `anthropic_messages` | 有 |
 | `/chat/completions` | `acompletion` | **无** |
 
-litellm 认会话 id 只有两条路（`proxy/litellm_pre_call_utils.py`）：header 路径
-`get_chain_id_from_headers()`（:430），或 body 路径从 `metadata.user_id` 里的
-`..._session_<uuid>` 抠（:456）。Claude Code 靠后者；OpenAI 格式的请求两条都不命中，
-于是本 guardrail 静默跳过。
+v1.113.1 的 [`get_chain_id_from_headers`](../litellm/proxy/litellm_pre_call_utils.py) 依次检查
+`x-litellm-trace-id`、`x-litellm-session-id`、`x-<vendor>-session-id`、Codex 的会话头和
+`x-session-id`。代理也能从 Anthropic 的 `metadata.user_id` 等字段提取会话。
+插件通过 [`get_session_id_from_request_data`](../litellm/integrations/custom_guardrail.py)
+依次读取 `litellm_session_id`、`metadata.session_id`、`litellm_metadata.session_id`。
 
-给这类客户端补上不用改代码，让它每轮发一个稳定的头即可，litellm 会自动认出来：
-
-```
-头名  匹配 ^x-.+-session-id$      （大小写不敏感，:47）
-值    匹配 ^[a-zA-Z0-9_\-]{8,}$   （:51）
-```
-
-即 `x-openclaw-session-id: <该对话固定的 id>`，或显式的 `x-litellm-session-id`（优先级更高）。
-硬要求仍是同一对话所有轮次完全一致，别掺时间戳或消息条数。
-
-**验证覆盖率别看 `applied_guardrails`**，那个字段是无条件记录的（`proxy/utils.py:1226`），
-静默 no-op 时同样会出现本 guardrail 的名字；`SpendLogs.session_id` 也会 fallback 到自动生成的
-trace id（`litellm_logging.py:5110`），永不为空。真判据是同一 `session_id` 有没有跨轮复用。
+客户端可以每轮传相同的 `x-litellm-session-id`，同时避免逐次变化的 `x-litellm-trace-id` 抢先匹配。
+验收时检查同一对话的实际出站 `x-kiro-session` 能否跨轮复用。`applied_guardrails` 有记录不代表
+插件写入了头，`SpendLogs.session_id` 有值也可能来自代理生成的 ID。
 
 ### 挂给其他模型
 
@@ -485,8 +485,7 @@ trace id（`litellm_logging.py:5110`），永不为空。真判据是同一 `ses
 （`ModelParamHelper._get_all_llm_api_params()` 里没有 `headers` / `extra_headers`），
 所以不会打散缓存。对不认识这个 header 的上游是多一个被忽略的头。
 
-未实测：bedrock / vertex 这类要对请求头做 SigV4 之类签名的 provider，多一个头是否影响签名。
-当前 6 个 kiro deployment 全是 anthropic provider，不涉及；将来挂到 bedrock 前先验这一条。
+当时验证的是 Anthropic 路由。若用于需要签名的其他 provider，需先验证签名和实际出站头。
 
 ## thinking_switch — 思考开关归一化
 
@@ -495,18 +494,10 @@ deepseek 仍然思考。
 
 ### 为什么需要
 
-`deepseek-v4-flash` 在成本表里没有 `supports_adaptive_thinking`，于是原生 Anthropic 直通
-路径上 `AnthropicMessagesConfig._translate_adaptive_effort_for_non_adaptive_model` 判它是
-非 adaptive 模型，走降级分支。那个分支的闸门是：
-
-```python
-if effort is None and not adaptive_thinking:
-    return
-```
-
-**`output_config.effort` 非空就足以进去**，随后无条件把 `thinking` 覆盖成
-`{"type": "enabled", "budget_tokens": N}`（effort -> budget：low=1024 / medium=2048 /
-high=4096 / xhigh=8192 / max=16384，再按 `max_tokens` 截断）。
+在 2026-08-05 复现问题的 `deepseek-v4-flash` 部署上，原生 Anthropic 路径将
+`output_config.effort` 换算成 `thinking.budget_tokens`，并启用思考。
+v1.113.1 的 [`_translate_adaptive_effort_for_non_adaptive_model`](../litellm/llms/anthropic/messages/native/transformation.py)
+还会检查模型对 adaptive、effort 和 reasoning 的支持及输出预算。下表仅对应原部署。
 
 而 Claude Code 关闭思考只是**不发 `thinking` 字段**，`output_config.effort` 照发 —— effort
 是独立的强度档，关掉思考后仍停留在上次的值。于是两态出站字节级相同，下游无从区分。生产
@@ -614,7 +605,7 @@ Error Code: 429
 Message: litellm.RateLimitError: Rate limit exceeded for model_per_key:
   deadbeef0123456789abcdef0123456789abcdef0123456789abcdef0badc0de:ratelimit-test.
   Limit type: requests. Current limit: 3, Remaining: 0.
-  Limit resets at: 2026-08-28 09:57:17 UTC
+  Limit resets at: 2026-08-28 17:57:17 UTC+8
 ```
 
 一行里泄漏了限速维度、key 的哈希、当前额度、剩余量和重置时刻，还带 `litellm.` 前缀暴露
@@ -631,11 +622,10 @@ Message: litellm.RateLimitError: Rate limit exceeded for model_per_key:
 | 429 / 500 / 502 / 503 / 504 | 换成固定文案 |
 | 其余（含 400 / 401 / 403 / 404） | 一个字都不碰 |
 
-400 保留原文是刻意的：客户端得知道自己请求哪里写错了，换成一句 "Bad request" 会让人无从
-下手。401 / 403 / 404 同理，本身不含内部细节，且下游要靠原文区分是 key 无效还是模型不存在。
+该插件保留 400、401、403 和 404 的原始信息，供调用方区分参数、权限和模型名称问题。
 
-改写只影响 HTTP 响应体。原始异常照旧由 litellm 自己的 failure logging 落进
-`LiteLLM_ErrorLogs` 与容器日志，取证能力不受影响。
+插件改写返回给客户端的异常和响应头，内部日志保留原始异常信息。排查时先核对该请求的
+SpendLogs 和代理日志，单独查 `LiteLLM_ErrorLogs` 可能找不到记录。
 
 `retry-after` 头必须透传，客户端退避只能靠它。同一异常上的 `reset_at`（绝对时刻，暴露
 限速窗口边界）和 `rate_limit_type`（暴露限速维度）都丢掉。这里有个真踩过的坑：
@@ -653,29 +643,23 @@ guardrails:
       default_on: true
 ```
 
-`default_on: true` 与其他 guardrail 相反，但**它其实不起作用**：
-`async_post_call_failure_hook` 由 `litellm.callbacks` 无条件遍历
-（`litellm/proxy/utils.py:2158`），不看 `default_on` 也不看模型级 `guardrails` 列表。
-写 `true` 只是让配置读起来不误导人，`mode` 取哪个值同样不影响，`post_call` 是最贴近语义
-的那个。因为绕过模型级开关，模型级 `guardrails: [...]` 列表里**不需要**写它，漏写也不会
-把它关掉。
+[`ProxyLogging.post_call_failure_hook`](../litellm/proxy/utils.py) 会调用已注册的
+`async_post_call_failure_hook`，保留先收到的 HTTP 异常作为改写结果。错误脱敏无需再写进
+模型级 `guardrails`，只改 `default_on` 也无法关闭失败回调。
 
 要临时关掉只能从 config 里摘掉这条再重启。
 
-### 两个不生效的边界
-
-都是上游结构决定的，不是本文件的缺陷。
+### 适用边界
 
 **认证阶段的错误改不了。** `user_api_key_auth` 里抛的异常（key 无效、模型不在白名单、
 预算超限）走 `ProxyLogging._handle_logging_proxy_only_error`，那条路调
-`post_call_failure_hook` 只为记日志，返回值不参与响应构造。好在这类错误本身文案就干净，
-泄漏面小。
+`post_call_failure_hook` 只为记日志，返回值不参与响应构造。
 
-**流式首字节之后的错误不改。** `async_data_generator` 拿到 `HTTPException` 会直接 raise
-而不是 yield SSE error 帧（`common_request_processing.py:3037`），连接被截断，客户端看到
-的是传输层异常而非 JSON 错误体。原路径至少会给一个 error 帧，所以中途改写会更糟。判据
-是 `request_data` 里有没有 `combined_usage_object`：`post_call_failure_hook` 会把已交付
-chunk 的用量提上来（`utils.py:2143`），有它就说明字节已经出门了。
+**已有用量时跳过改写。** [`stream_already_delivered`](error_sanitizer.py) 以
+`combined_usage_object` 非空作为跳过条件，原意是避免中途替换流式异常。
+v1.113.1 的 [`_failure_fields_to_lift`](../litellm/proxy/utils.py) 还会填入失败请求的
+估算用量。该字段无法证明客户端已收到首字节，非流式失败也可能跳过改写。上表只适用于
+进入本插件改写分支的异常。
 
 ### 测试
 
@@ -693,8 +677,17 @@ chunk 的用量提上来（`utils.py:2143`），有它就说明字节已经出�
 
 ## request_admission 请求上下文准入
 
-2026-11-15 已上线 `7115053d9da`，普通请求的远程复核触发线为 `500000`，替换
-2026-11-14 部署的 `af0c9b74b36`。此次只修改外部插件，已有部署
+**v1.113.1-fork 与外部挂载**　仓库版 [`request_admission.py`](request_admission.py) 中
+`_send_count` 的总时限为 30 秒，插件本身不重试。2026-11-27 的图片计数时限调整
+（`ec2296a6bcd`，部署记录 `b1156a32d4a`）只在 `litellm_image_precheck` 分支，不在这个标签中。
+2026-12-11 升级保留了单独维护的站点版，计数时限、重试、错误处理和按部署选择计数方式均有差异。
+切换或回滚时应保留与现场配置配套的文件，分别记录镜像 digest 和挂载文件哈希。下面说明仓库版行为。
+
+~~**Router 核心请求准入和错误路径补丁**~~　2026-11-06 在 `db202571ce2` 撤回 `27e276c5112` 和
+`0d923ebc042`。11 月 7 日改用 `f57b04e9710` 的外部回调，`0b852acb03f` 补齐非聊天请求边界。
+
+2026-11-15 上线 `7115053d9da`，将普通请求的远程复核触发线从
+~~`700000`~~（11 月 14 日的 `af0c9b74b36`）降到 `500000`。此次只修改外部插件，已有部署
 输入限额、CPA 改写和 fallback 配置不变，不需要构建核心镜像
 
 Claude Opus、Sonnet、Haiku 每轮先检查可复用的真实用量和计数记录。本地达到 500000，
@@ -704,14 +697,15 @@ Claude Opus、Sonnet、Haiku 每轮先检查可复用的真实用量和计数记
 
 其他没有可复用记录的请求，在本地达到 500000 或含未知加密 thinking 时调用该部署
 的 `count_tokens`。低于触发线的普通小请求不额外计数，但原生 Messages 的成功用量同样会
-成为后续历史基准。模型上限仍取 `model_info.max_input_tokens`，现有 950000 上限保持不变
+成为后续历史基准。模型上限取 `model_info.max_input_tokens`，`950000` 是当时的部署配置。
 
 Claude 本地计数统一去掉部署模型的 `anthropic/` 前缀，避免同一模型因声明写法不同而落入
 不同 tokenizer。只规范计数器的模型参数，不改实际路由、生成模型或请求正文
 
 远程值达到上限时拒绝，计数失败不继续向该部署发送生成请求。可信历史用量或其保守增量
 估算达到上限时，也直接拒绝，不允许较低的远程值重新放行。校准增量仍可能高估，因此此处
-优先减少漏拦，可能提前要求压缩。纯本地计数即使已超过上限，也保留远程复核机会。
+优先减少漏拦，可能提前要求压缩。达到复核线的普通 Claude 请求即使本地计数已超过
+部署上限，也保留远程复核机会。
 所有拒绝仍进入已有错误与 fallback 处理，插件不擅自改变回退模型
 
 同一内容的远程计数保留五分钟。复用范围同时核对调用方、部署、上游模型、认证及出站身份，
@@ -742,7 +736,8 @@ Claude 本地计数统一去掉部署模型的 `anthropic/` 前缀，避免同�
 增量按本次历史的真实与本地计数比例校准，比例至少为 1。尚未达到上限时，新增本地计数
 超过 20000，或估算值距离输入上限不足 50000，会重新远程复核。普通和流式 Messages 的每次完整响应都能刷新
 基准，因此无须在首次计数后每轮必然再 count。Chat 和 Responses 桥接可复用相同请求的计数，
-目前不从它们的响应建立新的 assistant 前缀基准。新图片、未知 thinking、历史改写、工具或
+目前不从它们的响应建立新的 assistant 前缀基准。Claude 原生 Responses 达到触发线且未走
+Chat 桥接时，插件无法远程核验，会拒绝请求。新图片、未知 thinking、历史改写、工具或
 系统提示改变均重新核验，不把密文长度当作 token 数
 
 成功回调直接复用请求时的本地输入计数作为校准分母，不再对完整历史加 assistant 重算。
@@ -792,13 +787,14 @@ Claude 候选保留到选定部署后检查；全部候选超限时返回 `Conte
 `model_info.max_input_tokens` 设为 `1000000`，不需要改变供应商模型目录
 
 2026-11-07 已在 patch.4 镜像配套 `0b852acb03f` 外部插件上启用。百万级输入上限封顶
-`1000000`，当前 DeepSeek V4.1 Flash 同源部署为 `970000`，保留其他已有较小上限。
+`1000000`，当时 DeepSeek V4.1 Flash 同源部署为 `970000`，保留其他已有较小上限。
 两个暂不使用的本地 LM Studio 模型保持原配置，未按未经核验的记忆值补写容量
 
 所有部署复用 LiteLLM 的 tokenizer、Anthropic system 提取和 Responses 输入转换，包含 system、
 instructions、工具定义和工具历史，不重命名工具，不修改用户消息。计数失败或全局计数关闭时，
 返回明确的本地无法核验提示，建议 `/compact` 或开启新会话，不再把未知长度的请求继续发给
-上游。1.110.2 的通用计数器只统计服务端工具结果的可读字段。严格准入遇到含
+上游。自 1.110.2 起，通用计数器沿用[上游服务端工具计数](https://github.com/BerriAI/litellm/pull/51334)，
+只统计工具结果的可读字段。`5dac8bb6f06` 将密文检查保留在准入插件。严格准入遇到带非空
 `encrypted_content` 的 `web_search_result` 或含 `encrypted_stdout` 的
 `encrypted_code_execution_result`，仍在生成前返回 400。空搜索结果与工具错误结果可正常计数。
 Responses 的正常加密推理和加密压缩历史按下述规则保留并交由上游校验
@@ -830,7 +826,7 @@ Responses 的 `previous_response_id`、`conversation`、`item_reference`，以�
 
 2026-11-09 加密历史兼容修复已随 patch.5 与 Claude 计数修复一同部署。
 该修复只更新外部准入插件，不额外修改 LiteLLM 核心或 CPA。当时 Opus 仍使用上游计数，计数失败
-仍拒绝请求。2026-11-13 已按上述说明改为本地估算
+仍拒绝请求。2026-11-13 短暂改用纯本地估算，次日改为按阈值复核。
 
 本机隔离代理重放同一份失败请求，普通和流式调用真实上游均返回 HTTP 200，实际模型均为
 `gpt-6.1-terra`。普通响应输入 26065 tokens，输出限制 32 tokens；流式收到 `message_stop`
@@ -852,8 +848,8 @@ Claude 的非空 `container` 隐藏上下文仍无法本地核验，继续拒绝
 
 ### Opus、Sonnet、Haiku 逐请求上游计数历史
 
-本节保留此前远程计数的调查与上线记录。2026-11-13 移除了逐请求远程调用路径，
-2026-11-14 上线本节开头描述的按阈值与历史记录复核。以下内容记录当时行为
+~~**每次 Claude 生成前都发起远程计数**~~　2026-11-13 在 `1fe2691bfa1` 移除，11 月 14 日改为
+按阈值与历史记录复核。以下为当时的调查与上线记录。
 
 2026-11-10 候选插件修正计数与生成的身份差异，已于 2026-11-13 随 1.109 部署。计数不再从原始请求的
 metadata、litellm_metadata 或 proxy_server_request 单独取 User-Agent、X-App 和 beta，
@@ -881,8 +877,8 @@ metadata、litellm_metadata 或 proxy_server_request 单独取 User-Agent、X-Ap
 旧候选镜像和历史测试记录不代表这次修复已发布，服务器旧暂存插件和 manifest 不可直接用于上线
 
 晚间修复后，全部外部插件及相关核心回归合计 786 项通过，新增用例已验证旧实现失败、新实现通过。
-以今天改动前的 `cd630e62698` 为基线运行完整 `scripts/pre_commit_lint.sh` 通过，五项 lint gate
-均未超出基线，插件单独 basedpyright 为零错误。当前插件 SHA256 为
+以当时改动前的 `cd630e62698` 为基线运行完整 `scripts/pre_commit_lint.sh` 通过，五项 lint gate
+均未超出基线，插件单独 basedpyright 为零错误。该版插件 SHA256 为
 `99b7ba1cd607f1387ee60128d46d5868e57f4cca55c0875e5dddd63ad6a0ab82`。
 这些是本地源码验收结果。随后已构建并预拉取 `v1.108.0-fork.patch.5`，源码 `3b0a3d4a6e9`，
 镜像 digest 为 `sha256:30a88b8e23a89cce022ed042c54259b25ab99376cf910237fea58b6c9a17a4ee`。
@@ -937,7 +933,7 @@ Claude 请求，不回退本地估算。错误只显示异常类型，不回显�
 后续修复须同时验证 LiteLLM 的输入转换与 CPA 的计数兼容性，不能仅凭短文本或合成请求
 成功判断可上线。部署时需备份旧插件、核验新文件哈希并重启主代理加载；回滚恢复旧插件再重启。
 2026-11-09 首次部署提交 `2b6fab9af53` 后，带逐轮 `output_config` 的计数请求被上游拒绝，
-导致正常 Opus 请求进入 fallback。已于 UTC 04:07 回滚旧插件，UTC 04:08 观察到真实 Opus
+导致正常 Opus 请求进入 fallback。已于 12:07 回滚旧插件，12:08 观察到真实 Opus
 请求成功。首次部署的健康检查与短文本计数不足以覆盖 Claude Code 实际请求，镜像仍为 patch.4
 
 本地验证通过全部 569 项外部插件回归，其中准入测试 60 项，ruff 和 basedpyright 通过。
@@ -953,11 +949,11 @@ Claude 请求，不回退本地估算。错误只显示异常类型，不回显�
 或计数失败后下一条正常请求仍能使用 Opus。正式镜像独立进程调用真实上游，验证计数
 `1200376` 的请求在 100 万上限处拒绝，Messages、Chat 和 Responses 的真实生成均返回 Opus
 
-修复提交 `54f206439cb` 已于 2026-11-09 UTC 04:16 部署，仅替换插件并重启主代理，约
+修复提交 `54f206439cb` 已于 2026-11-09 12:16 部署，仅替换插件并重启主代理，约
 48 秒不可用。正式镜像临时 HTTP 代理依次验证正常请求 200、超限请求 400、后续正常请求
 200。生产 `/v1/messages` 的逐轮配置、工具和 thinking 请求返回 Opus，重试与 fallback 均为 0。
-但实际用户的 `thinking.display=updates` 随后被 CPA 计数接口拒绝。已于 UTC 04:22:45 再次
-回滚旧插件，UTC 04:24 的受影响用户真实请求恢复 Opus，fallback 为 0。当时生产尚未启用可靠的
+但实际用户的 `thinking.display=updates` 随后被 CPA 计数接口拒绝。已于 12:22:45 再次
+回滚旧插件，12:24 的受影响用户真实请求恢复 Opus，fallback 为 0。当时生产尚未启用可靠的
 上游计数准入，不能把合成请求验收结果当成真实业务已恢复的证据
 
 后续本地候选修复已修改 LiteLLM 核心，需新构建，不能只替换插件。相关回归 778 项通过，
@@ -969,7 +965,7 @@ extra_body，计数保持相同语义，不将它拍平覆盖顶层参数。两�
 CPA v8.0.61 对未识别为原生客户端的计数请求重建基础 beta，导致 display updates 等字段的
 功能头丢失；它已有原生 Claude Code 透传机制。保留真实客户端的 User-Agent、X-App 和
 原始 beta 后，两份实际失败请求在未修改的 CPA 上均返回 200，计数为 52176 和 171941。
-因此当前 Claude Code 场景无需修改 CPA 源码或全局配置，也不需要新增 CPA 插件。不得伪造
+因此当时的 Claude Code 场景无需修改 CPA 源码或全局配置，也不需要新增 CPA 插件。不得伪造
 缺失的客户端身份，也不得将客户端 Authorization、x-api-key 或 Cookie 转发到上游
 
 候选计数插件仅从原始 proxy_server_request.headers、litellm_metadata.headers 或
@@ -1005,7 +1001,8 @@ litellm_settings:
 LITELLM_LOCAL_MODEL_COST_MAP=True .venv/bin/python -m pytest local_guardrails/test_request_admission.py -q
 ```
 
-测试仅允许本机回环连接，覆盖三协议图片、上下文边界、system/tools 计数、合法服务端工具历史、本地计数失败、
+2026-12-11 的 `4bfd85ef16b` 改用本地回环服务接收请求，覆盖三协议图片、上下文边界、
+system/tools 计数、合法服务端工具历史、本地计数失败、
 模型候选过滤、直接 deployment ID、上下文 fallback，以及已有自动压缩后发送的真实 Router
 流程。模拟供应商通过 HTTP 接收 Rust 和 Python 两条传输路径的请求。Claude 回归覆盖三个系列及
 Messages、Chat、Responses，验证普通小请求不调用计数，
@@ -1078,7 +1075,7 @@ Ruff、格式和 Basedpyright 检查
 
 ### 2026-11-14 生产切换
 
-用户批准后，于新加坡时间 00:44:56 至 00:45:47 替换主代理只读挂载的外部插件并重启该容器。
+北京时间 00:44:56 至 00:45:47 替换主代理只读挂载的外部插件并重启该容器。
 镜像保持原固定 digest，未构建或拉取镜像，CPA、配置文件及其他插件均未改动。
 生产插件 SHA256 为 `14533a300b294ed979a6bf2a0074a16f7cd185b0782fbffc1efe0ab525380979`，
 与上述双 worker HTTP 验收版本相同
@@ -1095,6 +1092,9 @@ Ruff、格式和 Basedpyright 检查
 
 ## claude_code_review: Claude Code 两种审核模式
 
+~~**首版独立审核直接放行**~~　2026-11-05 在 `083960e2de5` 撤回，后续恢复请求识别。
+2026-11-07 的 `75bd29a3370` 加入以下两种模式，启用范围由配置决定。
+
 `claude_code_review.py` 提供全局 `pre_call` callback 和本地固定响应 provider。
 独立审核通过 callback 分流，原生 `safeguards` 复用 LiteLLM 的审核、鉴权和 SSE 实现。
 核心补丁只补配置字段、放行分支和原生路由接管，不另写流式协议解析器
@@ -1104,8 +1104,8 @@ Ruff、格式和 Basedpyright 检查
 
 | 本地放行 | 审核模型 | 模型作用范围 | 独立客户端审核 | 服务端 `safeguards` |
 |---|---|---|---|---|
-| `false` | `hoperun` | `client_only` | 转给 `hoperun` | 原样交给上游，保留上游结果 |
-| `false` | `hoperun` | `all` | 转给 `hoperun` | LiteLLM 调用 `hoperun` 审核 |
+| `false` | `review-model` | `client_only` | 转给 `review-model` | 原样交给上游，保留上游结果 |
+| `false` | `review-model` | `all` | 转给 `review-model` | LiteLLM 调用 `review-model` 审核 |
 | `true` | 任意值或未配置 | 任意值 | 本地放行 | 本地放行 |
 
 作用范围默认 `all`，保留已有 `safeguards_classifier_model` 的启用语义。
@@ -1182,12 +1182,12 @@ curl -sS "$LITELLM_BASE_URL/config/field/update" \
   -d '{"config_type":"general_settings","field_name":"claude_code_review_model_scope","field_value":"client_only"}'
 ```
 
-再配置指定审核模型，要求模型组已存在且调用者有权使用
+再将示例中的 `review-model` 替换为调用者有权使用的已有审核模型组
 
 ```bash
 curl -sS "$LITELLM_BASE_URL/config/field/update" \
   -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' \
-  -d '{"config_type":"general_settings","field_name":"safeguards_classifier_model","field_value":"hoperun"}'
+  -d '{"config_type":"general_settings","field_name":"safeguards_classifier_model","field_value":"review-model"}'
 ```
 
 要统一服务端和客户端审核，都转给指定模型，将 `claude_code_review_model_scope` 通过相同接口改成 `all`。
@@ -1221,7 +1221,7 @@ LITELLM_LOCAL_MODEL_COST_MAP=True .venv/bin/python -m pytest local_guardrails/te
 
 生产部署记录，2026-11-07
 
-审核配置为 `client_only`、`hoperun`、固定通过 `false`，三个字段由数据库持有且可热更新。
+审核配置为 `client_only`，已指定审核模型组，固定通过为 `false`。三个字段由数据库持有且可热更新。
 正式镜像在断网容器中通过审核分流、ACL、970000/1000000 两道准入检查，以及真实本地
 HTTP 超长输入和损坏图片拒绝测试。生产已读回配置、插件注册和健康状态，未发起付费模型
 请求，也未将配置验收视作真实 Claude Code 或多 worker 端到端验证

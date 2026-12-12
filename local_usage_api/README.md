@@ -1,18 +1,18 @@
 # 虚拟 key 自查用量
 
-个人 key 统一成 `llm_api_routes` 后调不了 litellm 的用量接口，而 `/user/daily/activity` 按 user_id 隔离、放开就全员互见。
-这个独立小服务让调用方用自己的 key 查自己的今天与近 7 天用量，不改 litellm 源码，也不碰 DB
+同一个 user_id 下的多把虚拟 key 需要分开统计。这个独立服务按调用方提交的 key 查询今天与近 7 天的
+Prometheus 指标，无需给 key 增加管理接口权限，也不读写 LiteLLM 数据库。
 
-跑测试：
+使用与当前代理源码配套的项目测试环境运行
 
 ```bash
-.venv/bin/python -m pytest local_usage_api/ -q
+LITELLM_LOCAL_MODEL_COST_MAP=True .venv/bin/python -m pytest local_usage_api/ -q
 ```
 
 ## 用法
 
 ```bash
-curl -s -H "Authorization: Bearer sk-xxxxx" http://<host>:4100/usage
+curl -fsS -H "Authorization: Bearer $LITELLM_API_KEY" "$USAGE_API_URL/usage"
 ```
 
 ```json
@@ -24,12 +24,13 @@ curl -s -H "Authorization: Bearer sk-xxxxx" http://<host>:4100/usage
 ```
 
 - `today` 从中国时间当天 00:00 算起，`last_7_days` 是含今天在内的 7 个中国自然日
-- 没带 `Authorization: Bearer` 直接拒绝，不会查 Prometheus；key 写错或从没用过，三项都是 0
-- Prometheus 不可用返回 502
+- 未提供 Bearer 凭据时直接拒绝。服务不向代理验证 key 状态，查不到对应时间序列时三项均为 0
+- Prometheus 连接失败、超时或返回 HTTP 错误时，整个查询返回 502
 
 ## 原理
 
-litellm 上报的 Prometheus 指标带 `hashed_api_key` 标签，值就是 `sha256(明文 key)`，与 litellm 的 `hash_token`
+确认 [LiteLLM 上报的 Prometheus 指标](https://docs.litellm.ai/docs/proxy/prometheus) 保留
+`hashed_api_key` 标签，值为 `sha256(明文 key)`，与 LiteLLM 的 `hash_token`
 以及 DB 里 `LiteLLM_VerificationToken.token` 相同（生产实测对上过）。服务收到明文 key 后本地算 hash，对下面三个指标各查一次
 `sum(increase(<metric>{hashed_api_key="<hash>"}[<窗口>s]))`，两个窗口共 6 条并发发出
 
@@ -39,17 +40,19 @@ litellm 上报的 Prometheus 指标带 `hashed_api_key` 标签，值就是 `sha2
 | `tokens` | `litellm_total_tokens_metric_total` |
 | `spend` | `litellm_spend_metric_total` |
 
-只接受明文 key，不接受直接传 hash：hash 在 Prometheus 里谁都看得到，收 hash 就等于谁都能查别人。
-明文 key 只在本服务内存里算一次 hash，不会发给 Prometheus，也不进访问日志（放在请求头里而不是 URL）
+服务总是对 Bearer 值计算一次 SHA-256，发给 Prometheus 的查询只带哈希。
+用明文 key 发起查询时走受信任的 HTTPS 入口，避免将请求头写入访问日志。
 
 ## 口径
 
-- 与 DB 日表 `LiteLLM_DailyUserSpend` 按整天对账，请求数、token、费用都差在 1% 以内（2026-09-15 全部 52 把 key）。
-  单个 key 可能差很多：DB 会给失败请求记估算的输入 token，Prometheus 不记，所以这里的 token 更接近实际消耗
-- token 包含缓存读取，与 litellm UI 同口径。上游网关如果把已含缓存的 `prompt_tokens` 直接当成 Anthropic 的 `input_tokens` 返回，这部分会多算大约一倍
-- 费用是 litellm 的账面值，部分模型有已知漏算（0 费用配置被 provider 分发绕过、流式不计费），只能当参考
-- `increase()` 看不到新序列的第一个样本，某个 key 第一次用某个模型的那次请求可能漏算
-- Prometheus 保留 15 天，7 天窗口够用
+请求数和 token 取整，费用保留四位小数。服务直接聚合 LiteLLM 上报的 token 和费用，不重新定价或拆分缓存。
+v1.113.1 的 [Prometheus 回调](../litellm/integrations/prometheus.py) 会单独累计部分已计费的失败请求。
+需要核对单笔费用时，按请求查看代理的计费明细和账本投递状态。
+
+Prometheus 的 [`increase()`](https://prometheus.io/docs/prometheus/latest/querying/functions/#increase)
+按采样点估算窗口内增量，首次采样前的请求可能漏算。保留期应覆盖整个查询窗口。
+2026-09-15 曾将全部 52 把 key 汇总后与 `LiteLLM_DailyUserSpend` 对账，当日三项总量差异均在 1% 内。
+个别 key 的差异可能更大，这次对账不保证其他日期的精度。
 
 ## 性能
 
@@ -58,25 +61,28 @@ litellm 上报的 Prometheus 指标带 `hashed_api_key` 标签，值就是 `sha2
 
 ## 生产部署
 
-直接复用 litellm 镜像：它自带 Python 3.13、fastapi、httpx、uvicorn，不用另外打镜像，也不用去拉新镜像。
-把 `usage_api.py` 放到 `docker-compose.yml` 同目录，再加一个服务：
+~~独立固定在 `v1.99.1-fork`，升级主代理时保持旧镜像~~　2026-12-11 升级到
+[`v1.113.1-fork`](../README.md) 时，主代理和 `usage-api` 一起切换到同一镜像 digest。
+两个服务仍各自声明镜像。下次升级时同时核对两项，另行核对只读挂载的 [`usage_api.py`](usage_api.py)。
+
+在 Compose 文件同目录放置 `usage_api.py`，确保镜像运行用户可读。将以下服务合入已有的 `services`。
+示例通过 Compose 内网访问 Prometheus，无需为本服务改动 Prometheus 的宿主机端口。
 
 ```yaml
+services:
   usage-api:
-    image: leikaiwei/litellm:v1.99.1-fork
+    image: leikaiwei/litellm@sha256:b55889c74c979f0aaba6486ab8440b7817f3a21916ab27ab657cceef1f167a8d
     restart: unless-stopped
     entrypoint: ["/app/.venv/bin/uvicorn", "--factory", "usage_api:build_app", "--app-dir", "/opt/usage_api", "--host", "0.0.0.0", "--port", "4100"]
     environment:
       PROMETHEUS_URL: http://prometheus:9090
     volumes:
-    - ./usage_api.py:/opt/usage_api/usage_api.py:ro
+      - ./usage_api.py:/opt/usage_api/usage_api.py:ro
     ports:
-    - 4100:4100
+      - "4100:4100"
 ```
 
-然后 `docker compose up -d usage-api`，只会新建这一个容器，litellm 本身不受影响。
-镜像标签写死，以后 litellm 升级不会连带改动这个服务
-
-Prometheus 的 `9090:9090` 宿主机端口建议一起换掉。Grafana 走 docker 内网 `http://prometheus:9090` 访问 Prometheus，本服务也是，
-都不依赖宿主机端口。换端口要重建 prometheus 容器，数据在命名卷 `litellm_prometheus_data` 里不会丢。
-compose 里的 `image: prom/prometheus` 没写版本，重建时别先 `pull`，否则会顺带升级 Prometheus
+若只更新用量服务，先确认 Prometheus 可达，再运行
+[`docker compose up -d --no-deps usage-api`](https://docs.docker.com/reference/cli/docker/compose/up/)。
+分别用无凭据和近期有用量的 key 检查 `/usage`。2026-12-11 切换后，无凭据返回 401，
+带凭据返回 200，响应含 `today` 和 `last_7_days`。回滚时同时复核旧镜像和挂载脚本。
