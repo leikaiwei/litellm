@@ -1,7 +1,7 @@
-"""在独立测试库执行，禁止指向生产库
+"""Run on an isolated PostgreSQL test database with synthetic billing rows.
 
-RETENTION_TEST_DATABASE=test_body_retention_20261018 RETENTION_TEST_SSH_HOST=litellm \
-  .venv/bin/python tests/integration/spend/test_spend_log_body_retention.py
+Set RETENTION_TEST_DATABASE to a dedicated test_body_retention_* database and
+RETENTION_TEST_SCRIPT to the cleanup script on the test host.
 """
 
 from __future__ import annotations
@@ -16,6 +16,8 @@ import time
 import unittest
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import PurePath
 from typing import Final, TypeAlias, cast
 
 Json: TypeAlias = "None | bool | int | float | str | list[Json] | dict[str, Json]"
@@ -254,14 +256,24 @@ CASES: Final = (
         _row(
             "b-old-encoded",
             "2026-06-01T00:00:00",
-            metadata=json.dumps(METADATA),
-            response=json.dumps({"usage": USAGE, "text": BODY}),
+            metadata=json.dumps(
+                {
+                    **METADATA,
+                    "usage_object": json.dumps({"units": 7, "attribution": BODY}),
+                    "additional_usage_values": {"units": 8, "attribution": BODY},
+                }
+            ),
+            response=json.dumps(
+                {"usage": {**USAGE, "attribution": BODY}, "message": {"usage": {"units": 9, "attribution": BODY}}}
+            ),
         ),
         {
             "messages": {},
             "proxy_server_request": {},
-            "response": json.dumps({"usage": USAGE}),
-            "metadata": json.dumps(CLEAN_METADATA),
+            "response": json.dumps({"usage": USAGE, "message": {"usage": {"units": 9}}}),
+            "metadata": json.dumps(
+                {**CLEAN_METADATA, "usage_object": json.dumps({"units": 7}), "additional_usage_values": {"units": 8}}
+            ),
         },
     ),
     FixtureCase(
@@ -383,9 +395,9 @@ class SpendLogBodyRetentionPostgresTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.database = os.environ.get("RETENTION_TEST_DATABASE", "")
         if not cls.database:
-            raise unittest.SkipTest("显式设置 RETENTION_TEST_DATABASE 后才运行独立数据库测试")
+            raise unittest.SkipTest("Set RETENTION_TEST_DATABASE to run the isolated database tests.")
         if not cls.database.startswith("test_body_retention_"):
-            raise RuntimeError("测试库名称必须以 test_body_retention_ 开头，禁止操作生产库")
+            raise RuntimeError("Only a dedicated database with the test_body_retention_ prefix is allowed.")
         cls.host = os.environ.get("RETENTION_TEST_SSH_HOST", "")
         cls.container = os.environ.get("RETENTION_TEST_CONTAINER", "litellm_db")
         cls.user = os.environ.get("RETENTION_TEST_DB_USER", "llmproxy")
@@ -422,7 +434,7 @@ class SpendLogBodyRetentionPostgresTest(unittest.TestCase):
         )
         elapsed: Final = time.monotonic() - started
         if elapsed > 2:
-            sys.stderr.write(f"测试 SQL {statement.lstrip().split()[0]} 耗时 {elapsed:.2f} 秒\n")
+            sys.stderr.write(f"SQL {statement.lstrip().split()[0]} took {elapsed:.2f}s\n")
         if result.returncode:
             raise AssertionError(result.stderr)
         return result.stdout.strip()
@@ -446,7 +458,7 @@ response='null'::jsonb,proxy_server_request='null'::jsonb WHERE request_id='j-ol
         )
 
     def tearDown(self) -> None:
-        sys.stderr.write(f"用例耗时 {time.monotonic() - self.started:.2f} 秒\n")
+        sys.stderr.write(f"Test took {time.monotonic() - self.started:.2f}s\n")
 
     def snapshot(self) -> dict[str, Row]:
         return cast(
@@ -493,7 +505,7 @@ response='null'::jsonb,proxy_server_request='null'::jsonb WHERE request_id='j-ol
                 *extra,
             )
         )
-        sys.stderr.write(f"清理 CLI 耗时 {time.monotonic() - started:.2f} 秒\n")
+        sys.stderr.write(f"Cleanup CLI took {time.monotonic() - started:.2f}s\n")
         if success:
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         else:
@@ -502,7 +514,7 @@ response='null'::jsonb,proxy_server_request='null'::jsonb WHERE request_id='j-ol
 
     def assert_cleaned(self, before: dict[str, Row]) -> None:
         after: Final = self.snapshot()
-        self.assertEqual(set(before), set(after), "请求记录数量必须完全保留")
+        self.assertEqual(set(before), set(after), "All request IDs must be preserved.")
         for case in CASES:
             request_id: Final = cast(str, case.row["request_id"])
             expected: Final = {**before[request_id], **case.changes}
@@ -536,7 +548,9 @@ FROM "LiteLLM_SpendLogs" WHERE request_id IN ('d-old-null','j-old-json-null') OR
         self.cleanup("--apply", "--max-batches", "1")
         partial: Final = self.snapshot()
         self.assertNotEqual(partial["a-old-object"], before["a-old-object"])
-        self.assertEqual(partial["c-old-legacy"], before["c-old-legacy"], "首批不能越过未处理记录")
+        self.assertEqual(
+            partial["c-old-legacy"], before["c-old-legacy"], "The first batch must not skip unprocessed records."
+        )
         self.cleanup("--apply")
         self.assert_cleaned(before)
         cleaned: Final = self.snapshot()
@@ -552,7 +566,7 @@ CREATE TRIGGER corrupt_accounting BEFORE UPDATE ON "LiteLLM_SpendLogs"
 FOR EACH ROW EXECUTE FUNCTION fixture_corrupt_accounting();
 """)
         self.cleanup("--apply", success=False)
-        self.assertEqual(self.snapshot(), before, "校验失败必须回滚同批全部更新")
+        self.assertEqual(self.snapshot(), before, "Failed verification must roll back the entire batch.")
         self.assertEqual(tuple(entry["phase"] for entry in self.audit()), ("planned",))
         self.sql('DROP TRIGGER corrupt_accounting ON "LiteLLM_SpendLogs";')
         self.cleanup("--apply")
@@ -632,6 +646,68 @@ FOR EACH ROW WHEN (OLD.request_id='c-old-legacy') EXECUTE FUNCTION fixture_corru
                 else {}
             )
             self.assertEqual(_normalized(after[request_id]), _normalized({**row, **changes}), request_id)
+
+    def test_cutover_excludes_older_requests_during_preview_resume_and_overlap(self) -> None:
+        floor: Final = (datetime.now(timezone.utc) - timedelta(days=31)).replace(microsecond=0)
+        _ = self.sql(f"""UPDATE "LiteLLM_SpendLogs" SET "startTime" = '{floor.isoformat()}'::timestamp +
+            CASE request_id WHEN 'a-old-object' THEN interval '-1 second' WHEN 'b-old-encoded' THEN interval '0'
+            WHEN 'c-old-legacy' THEN interval '1 second' ELSE interval '2 seconds' END""")
+        opts: Final = ("--retention-days", "30", "--not-before", floor.isoformat())
+        cutoff: Final = (floor + timedelta(seconds=2)).isoformat()
+        before: Final = self.snapshot()
+        _ = self.cleanup(*opts, "--apply", "--cutoff", floor.isoformat())
+        self.assertEqual(self.snapshot(), before)
+        self.assertNotEqual(self.command(("test", "-e", self.state)).returncode, 0)
+        _ = self.cleanup(*opts, "--apply", "--cutoff", (floor + timedelta(days=2)).isoformat(), success=False)
+        self.assertEqual(self.snapshot(), before)
+        preview: Final = self.cleanup(*opts, "--cutoff", cutoff)
+        self.assertIn("扫描 2 条，正文 2 条", preview.stdout)
+        self.assertEqual(self.snapshot(), before)
+        _ = self.cleanup(*opts, "--apply", "--cutoff", cutoff, "--batch-size", "1", "--max-batches", "1")
+        self.assertEqual(self.snapshot()["c-old-legacy"], before["c-old-legacy"])
+        _ = self.cleanup(*opts, "--apply", "--cutoff", cutoff)
+        after: Final = self.snapshot()
+        changes: Final = {str(case.row["request_id"]): case.changes for case in CASES if case.changes}
+        expected: Final = {
+            **before,
+            "b-old-encoded": {**before["b-old-encoded"], **changes["b-old-encoded"]},
+            "c-old-legacy": {**before["c-old-legacy"], **changes["c-old-legacy"]},
+        }
+        self.assertEqual(
+            {key: _normalized(row) for key, row in after.items()},
+            {key: _normalized(row) for key, row in expected.items()},
+        )
+        overlap: Final = self.cleanup(*opts, "--apply", "--cutoff", cutoff)
+        self.assertIn("扫描 2 条，正文 0 条", overlap.stdout)
+        self.assertEqual(self.snapshot(), after)
+
+    def test_init_reuses_cutover_without_resetting_an_advanced_cursor(self) -> None:
+        directory: Final = self.directory + "/window"
+        script: Final = str(PurePath(self.script).with_name("initialize_retention.py"))
+        init: Final = ("python3", script, "--directory", directory, "--cutover")
+        floor: Final = datetime.now(timezone.utc) - timedelta(days=1)
+        first: Final = self.command((*init, floor.isoformat()))
+        self.assertEqual(first.returncode, 0, first.stderr)
+        state: Final = directory + "/state.json"
+        original: Final = {
+            "identity": "litellm_db/litellm/30",
+            "completed_cutoff": floor.replace(tzinfo=None).isoformat(),
+        }
+        self.assertEqual(json.loads(self.command(("cat", state)).stdout), original)
+        advanced: Final = json.dumps({**original, "cursor": {"start_time": floor.isoformat(), "request_id": "test"}})
+        write: Final = self.command(
+            ("python3", "-c", "import sys,pathlib; pathlib.Path(sys.argv[1]).write_text(sys.stdin.read())", state),
+            stdin=advanced,
+        )
+        self.assertEqual(write.returncode, 0, write.stderr)
+        same: Final = self.command((*init, floor.astimezone(timezone(timedelta(hours=8))).isoformat()))
+        self.assertEqual(same.returncode, 0, same.stderr)
+        other: Final = self.command((*init, (floor - timedelta(seconds=1)).isoformat()))
+        self.assertNotEqual(other.returncode, 0)
+        self.assertEqual(self.command(("cat", state)).stdout, advanced)
+        self.assertEqual(
+            self.command(("cat", directory + "/window.env")).stdout, f"SPENDLOGS_CUTOVER_UTC={floor.isoformat()}\n"
+        )
 
     def test_existing_file_lock_prevents_concurrent_run(self) -> None:
         before: Final = self.snapshot()

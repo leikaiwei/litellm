@@ -76,7 +76,7 @@ Chat 转换器移除 `function.parameters` 顶层的 `custom` 元数据，递归
 
 **[个人用量服务](local_usage_api/README.md)**　`/usage` 按虚拟 key 查询 Prometheus 的今日及近七个中国自然日统计。服务与代理复用镜像，脚本单独挂载。单笔费用以明细与账本核对。
 
-**[日志正文维护](scripts/spend_log_body_retention.md)**　宿主机任务保留基础账单。`main` 的模板仍是 90 天，生产已在 11 月换表后改用有切换下界的 30 天任务，见[独立维护提交](https://github.com/leikaiwei/litellm/commit/a2a61ac66fcf92dfffdedb0001af23a3b42b7e8d)。不能用主分支模板覆盖现场游标或定时单元。
+**[日志正文维护](scripts/spend_log_body_retention.md)**　宿主机定时任务按请求时间清理满 30 天的正文，保留基础账单。每天 23:00 开始，使用切表下界和独立游标，支持断点续跑。`main` 已合入 `a2a61ac66fc` 并对齐现场脚本与两个 unit。升级时保留原窗口和游标。手动调用脚本须显式传入 30 天和切表下界。
 
 **[镜像发布](litellm/deploy/docker/README.md#fork-发布流程)**　[工作流](.github/workflows/docker_release_auto.yml) 按标签构建一次 `linux/amd64`，推送 GHCR，配置凭据时同时推送 Docker Hub。`proxy-runtime` 保留 Pillow，最终镜像执行 PNG 编解码检查。构建上下文排除本地运维目录、环境和 Rust 构建产物。
 
@@ -103,6 +103,7 @@ Chat 转换器移除 `function.parameters` 顶层的 `custom` 元数据，递归
 
 ### 已撤回或迁移
 
+- ~~**正文清理定时任务沿用 90 天模板**~~　2026-11-22 切表后改为 30 天。旧目录单独保留，脚本独立运行的默认值仍为 90 天。
 - ~~**Python 价格目录补缺**~~　1.113.1 移除 `get_model_cost_map.py` 旧实现及对应测试。补缺策略迁到 Rust，仍需维护。
 - ~~**Claude 每轮生成前无条件远程计数**~~　`1fe2691bfa1` 取消逐次调用。~~仅本地检查~~ 随后由 `af0c9b74b36` 改为按阈值复核，~~700000 触发线~~ 在 `7115053d9da` 降为 500000。
 - ~~**Router 和供应商层参数兼容拦截**~~　`bc0cbe644d0` 撤回 `07809f68f9e`，改由 `8eea27217d3` 的外部 guardrail 处理。
@@ -128,7 +129,7 @@ Chat 转换器移除 `function.parameters` 顶层的 `custom` 元数据，递归
 <details>
 <summary>历史镜像、插件变更和验收范围</summary>
 
-**1.110.2**　镜像 `leikaiwei/litellm@sha256:64ad8228d4b35f23b9499c22c0d356494d6fe07445c1b96b881604ce1a65e51f`。新账本替换旧表及枚举，不能只回退镜像。11-21 开启 `latest_turn`，普通 Chat 精简为最后一轮可保留内容。11-22 的换表中断 469 秒，与代理升级分开统计。旧表已退役。11-27 [图片计数时限调整](https://github.com/leikaiwei/litellm/commit/ec2296a6bcd215b70cc1c5456385cb5abcc78353)单独部署，之后现场插件又有调整，未随主分支发版。
+**1.110.2**　镜像 `leikaiwei/litellm@sha256:64ad8228d4b35f23b9499c22c0d356494d6fe07445c1b96b881604ce1a65e51f`。新账本替换旧表及枚举，不能只回退镜像。11-21 开启 `latest_turn`，普通 Chat 精简为最后一轮可保留内容。11-22 的换表中断 469 秒，与代理升级分开统计。旧表已退役。同步启用有切表下界的 30 天正文清理。11-27 [图片计数时限调整](https://github.com/leikaiwei/litellm/commit/ec2296a6bcd215b70cc1c5456385cb5abcc78353)单独部署，之后现场插件又有调整，未随主分支发版。
 
 **1.109.0**　镜像 `leikaiwei/litellm@sha256:d533be118fdf405b127ced8c87e3bbe76e57f9c37849a3588a94a90dc63f2ef2`。当时六个 Claude 部署的输入上限统一为 950000，隔离计数用例验证 949999 放行、950000 拒绝。11-13 至 11-15 仅替换外部插件，先取消逐次远程计数，再引入阈值复核与可信用量复用。曾有请求本地估算 524451、远程计数 776998、生成端实际报告 1003389，故触发线无法单独保证准确。11-15 切换后核对回调、哈希和限额，未另发付费请求。
 
