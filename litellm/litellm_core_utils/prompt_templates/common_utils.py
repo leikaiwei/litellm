@@ -10,11 +10,12 @@ from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain, groupby
 from types import MappingProxyType, ModuleType
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias, cast
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, cast
 
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.constants import GEMINI_FILE_INSPECTION_KEYS
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     extract_file_data as extract_file_data,  # noqa: PLC0414  # public compatibility re-export
@@ -689,6 +690,54 @@ def messages_with_file_parts_as_image_urls(messages: Sequence[AllMessageValues])
     return tuple(_typed_message_with_file_parts_as_image_urls(message) for message in messages)
 
 
+GEMINI_ONLY_MEDIA_KEYS: Final = frozenset({"video_metadata", *GEMINI_FILE_INSPECTION_KEYS})
+_MessageT = TypeVar("_MessageT")
+
+
+def _media_part_fields(part: object) -> tuple[Mapping[str, object], str, Mapping[str, object] | None] | None:
+    fields: Final = as_str_mapping(part)
+    media_key: Final = None if fields is None else fields.get("type")
+    if fields is None or media_key not in ("file", "image_url", "input_audio", "video_url"):
+        return None
+    return fields, media_key, as_str_mapping(fields.get(media_key))
+
+
+def _part_has_gemini_slices(part: object) -> bool:
+    match _media_part_fields(part):
+        case (fields, _, media):
+            return not GEMINI_ONLY_MEDIA_KEYS.isdisjoint(fields) or not GEMINI_ONLY_MEDIA_KEYS.isdisjoint(media or {})
+        case None:
+            return False
+
+
+def message_has_gemini_slices(message: Mapping[str, object]) -> bool:
+    return any(map(_part_has_gemini_slices, content_parts(message)))
+
+
+def _without_gemini_slice_keys(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in fields.items() if key not in GEMINI_ONLY_MEDIA_KEYS}
+
+
+def _part_without_gemini_slices(part: object) -> object:
+    match _media_part_fields(part):
+        case (fields, media_key, media):
+            return {
+                **_without_gemini_slice_keys(fields),
+                **({} if media is None else {media_key: _without_gemini_slice_keys(media)}),
+            }
+        case None:
+            return part
+
+
+def message_without_gemini_slices(message: _MessageT) -> _MessageT:
+    fields: Final = as_str_mapping(message)
+    if fields is None or not message_has_gemini_slices(fields):
+        return message
+    return cast(  # cast-ok: the same message with Gemini-only slice fields removed from its media parts
+        _MessageT, {**fields, "content": [_part_without_gemini_slices(part) for part in content_parts(fields)]}
+    )
+
+
 def as_openai_image_part(part: Mapping[str, object]) -> ChatCompletionImageObject | None:
     """One image content part rewritten into chat-completions dialect, or None when it is not one.
 
@@ -1275,7 +1324,11 @@ def _definitions_shadowed_by_defs(json_schema: Mapping[str, object]) -> Mapping[
     )
 
 
-def defs_unpacked(json_schema: Mapping[str, object], keep_ref_siblings: bool = False) -> Mapping[str, object]:
+def defs_unpacked(
+    json_schema: Mapping[str, object],
+    keep_ref_siblings: bool = False,
+    keeps_ref: Callable[[str, _DefsScope], bool] = _keeps_no_ref,
+) -> Mapping[str, object]:
     import copy
 
     unpacked: Final = copy.deepcopy(dict(json_schema))
@@ -1287,7 +1340,13 @@ def defs_unpacked(json_schema: Mapping[str, object], keep_ref_siblings: bool = F
         **_definitions_shadowed_by_defs(json_schema),
     }
     if defs:
-        unpack_defs(unpacked, defs, max_inlined_bytes=DEFS_MAX_INLINED_BYTES, keep_ref_siblings=keep_ref_siblings)
+        unpack_defs(
+            unpacked,
+            defs,
+            max_inlined_bytes=DEFS_MAX_INLINED_BYTES,
+            keep_ref_siblings=keep_ref_siblings,
+            keeps_ref=keeps_ref,
+        )
     return unpacked
 
 
@@ -1497,6 +1556,80 @@ def strip_litellm_response_only_fields(message: AllMessageValues) -> AllMessageV
 def strip_litellm_internal_message_fields(message: AllMessageValues) -> AllMessageValues:
     """``strip_litellm_response_only_fields`` plus ``reasoning_content``, for endpoints that reject it too."""
     return _message_without_fields(message, LITELLM_INTERNAL_MESSAGE_FIELDS)
+
+
+_TEXT_OFFSET_KEY: Final = "text_offset"
+FORWARDED_TEXT_OFFSETS_KEY: Final = "thinking_text_offsets"
+_NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+def thinking_block_without_text_offset(block: object) -> object:
+    fields: Final = as_str_mapping(block)
+    if fields is None or _TEXT_OFFSET_KEY not in fields:
+        return block
+    return {key: value for key, value in fields.items() if key != _TEXT_OFFSET_KEY}
+
+
+def _text_offsets(fields: Mapping[str, object]) -> tuple[object, ...]:
+    return tuple(
+        (as_str_mapping(block) or _NO_FIELDS).get(_TEXT_OFFSET_KEY)
+        for block in as_object_list(fields.get("thinking_blocks")) or ()
+    )
+
+
+def _provider_fields(message: Mapping[str, object]) -> Mapping[str, object]:
+    return as_str_mapping(message.get("provider_specific_fields")) or _NO_FIELDS
+
+
+def _with_plain_thinking_blocks(fields: Mapping[str, object]) -> Mapping[str, object]:
+    blocks: Final = as_object_list(fields.get("thinking_blocks"))
+    if blocks is None:
+        return fields
+    return {**fields, "thinking_blocks": [thinking_block_without_text_offset(block) for block in blocks]}
+
+
+def without_text_offsets(message: AllMessageValues) -> AllMessageValues:
+    """Drop the ``text_offset`` litellm puts on a thinking block written after text, which no upstream accepts."""
+    provider_fields: Final = _provider_fields(message)
+    if all(offset is None for offset in (*_text_offsets(message), *_text_offsets(provider_fields))):
+        return message
+    return cast(  # cast-ok: the same message with each thinking block minus text_offset
+        AllMessageValues,
+        {
+            **_with_plain_thinking_blocks(message),
+            **({"provider_specific_fields": _with_plain_thinking_blocks(provider_fields)} if provider_fields else {}),
+        },
+    )
+
+
+def with_text_offsets_beside_thinking_blocks(message: AllMessageValues) -> AllMessageValues:
+    """
+    ``without_text_offsets`` for an endpoint that can be another LiteLLM proxy. The offsets
+    move to ``provider_specific_fields``, which every LiteLLM version ignores or drops
+    before a provider call, so only a proxy that reads them restores the written order.
+    """
+    offsets: Final = _text_offsets(
+        {"thinking_blocks": with_forwarded_text_offsets(message, message.get("thinking_blocks"))}
+    )
+    plain: Final = without_text_offsets(message)
+    if all(offset is None for offset in offsets):
+        return plain
+    return cast(  # cast-ok: the same message with one more provider_specific_fields entry
+        AllMessageValues,
+        {**plain, "provider_specific_fields": {**_provider_fields(plain), FORWARDED_TEXT_OFFSETS_KEY: list(offsets)}},
+    )
+
+
+def with_forwarded_text_offsets(message: Mapping[str, object], thinking_blocks: object) -> object:
+    """The thinking blocks with the offsets ``with_text_offsets_beside_thinking_blocks`` moved off them."""
+    offsets: Final = as_object_list(_provider_fields(message).get(FORWARDED_TEXT_OFFSETS_KEY))
+    blocks: Final = as_object_list(thinking_blocks)
+    if offsets is None or blocks is None or len(offsets) != len(blocks):
+        return thinking_blocks
+    return [
+        block if fields is None or offset is None else {**fields, _TEXT_OFFSET_KEY: offset}
+        for block, fields, offset in zip(blocks, map(as_str_mapping, blocks), offsets)
+    ]
 
 
 def strip_prefill_prefix_field(message: AllMessageValues) -> AllMessageValues:
@@ -1861,6 +1994,33 @@ def drop_tool_reference_parts_from_tool_messages(
     if not any(_tool_message_carries_tool_reference(message) for message in messages):
         return messages
     return [_drop_tool_reference_parts(message) for message in messages]
+
+
+def _is_reasoning_only_assistant_message(message: Mapping[str, object]) -> bool:
+    if message.get("role") != "assistant" or message.get("content") is not None:
+        return False
+    if message.get("tool_calls") or message.get("function_call"):
+        return False
+    return bool(message.get("reasoning_content") or message.get("thinking_blocks"))
+
+
+def fill_empty_content_on_reasoning_only_assistant_messages(
+    messages: list[AllMessageValues],  # mutable-ok: message pipelines type messages as mutable lists
+) -> list[AllMessageValues]:  # mutable-ok: message pipelines type messages as mutable lists
+    """
+    Give an assistant message that carries only reasoning an empty text ``content``.
+
+    The OpenAI chat spec requires ``content`` unless the message has tool calls, and strict
+    OpenAI-compatible servers such as llama.cpp reject one without it (#54504).
+    """
+    if not any(_is_reasoning_only_assistant_message(message) for message in messages):
+        return messages
+    return [
+        cast(AllMessageValues, {**message, "content": ""})  # cast-ok: dict spread keeps the reasoning fields
+        if _is_reasoning_only_assistant_message(message)
+        else message
+        for message in messages
+    ]
 
 
 INSTRUCTION_MESSAGE_ROLES: Final = frozenset({"system", "developer"})

@@ -1,8 +1,10 @@
 # LiteLLM (Fork)
 
-本仓库基于 [BerriAI/litellm](https://github.com/BerriAI/litellm)。本次核对以已合入的 [v1.113.1](https://github.com/BerriAI/litellm/releases/tag/v1.113.1)（`b257ce835f4`）为准。下文时间均为北京时间。
+本仓库基于 [BerriAI/litellm](https://github.com/BerriAI/litellm)。本次核对以已合入的 [v1.115.1](https://github.com/BerriAI/litellm/releases/tag/v1.115.1)（`e52bd401869`）为准。下文时间均为北京时间。
 
 **已发布**　[v1.113.1-fork](https://github.com/leikaiwei/litellm/tree/v1.113.1-fork) 对应 `516d45d5d67`。2026-12-11 04:15 主代理与 usage-api 切换到同一镜像 `leikaiwei/litellm@sha256:b55889c74c979f0aaba6486ab8440b7817f3a21916ab27ab657cceef1f167a8d`。[构建记录](https://github.com/leikaiwei/litellm/actions/runs/48622937132) · [发布流程](litellm/deploy/docker/README.md#fork-发布流程)
+
+**1.115.1 合并说明**　计费入口迁至 `cost/entry.py`，保留本地计价开关和目录补缺。DeepSeek Messages 向上游重试判断传入原始消息，同时保留跨模型历史修复。缓存预测沿用上游的模拟转换上下文。升级旧账本实例时显式设置 `general_settings.use_spend_logs_ledger: true`，新版默认关闭。
 
 **主分支待发布**　2026-12-12 在 `6c6b5ff811e` 补齐 `anthropic/deepseek-v4-pro` 的缓存读取单价。上述镜像仍使用旧目录。外置插件、用量服务脚本和宿主机定时任务独立部署，不能从镜像标签推断它们的版本。
 
@@ -16,13 +18,13 @@
 
 ### 计费与用量
 
-**只按本地单价计费**　[`__init__.py`](litellm/__init__.py)、[`cost_calculator.py`](litellm/cost_calculator.py)、[`litellm_logging.py`](litellm/litellm_core_utils/litellm_logging.py)
+**只按本地单价计费**　[`__init__.py`](litellm/__init__.py)、[`cost/entry.py`](litellm/cost/entry.py)、[`litellm_logging.py`](litellm/litellm_core_utils/litellm_logging.py)
 
 上游网关回传的成本可能覆盖本地部署单价，导致流式与非流式费用不同。`litellm_settings.always_use_local_pricing` 或 `LITELLM_ALWAYS_USE_LOCAL_PRICING=true` 可启用本地计价，默认关闭。启用后，通用计价和日志路径跳过 `x-litellm-response-cost`、已写入的 `response_cost`、供应商报告费用和 `usage.cost` 快捷分支。上游报零也不能证明本地已配置免费价格。独立计价路径需分别核对，例如视频的 `provider_reported_cost_usd` 不受此开关统一控制。
 
 **DeepSeek 兼容端点价格**　[主目录](model_prices_and_context_window.json)和[包内备份](litellm/model_prices_and_context_window_backup.json)
 
-两份目录各增加 `anthropic/deepseek-v4-pro`，使 Anthropic 兼容端点能按该模型定价。输入、输出、缓存读取基础单价跟随同一文件的 `deepseek/deepseek-v4-pro`，不复制直连的错峰规则。发布版只写了旧字段 `input_cost_per_token_cache_hit`，计费器会把命中缓存的部分按普通输入计费。主分支补入 `cache_read_input_token_cost`，保留旧字段。[回归测试](tests/unit/test_deepseek_model_metadata.py)同时核对两份目录及混合命中时的实际费用。
+两份目录各增加 `anthropic/deepseek-v4-pro`，使 Anthropic 兼容端点能按该模型定价。输入、输出、缓存读取基础单价跟随同一文件的 `deepseek/deepseek-v4-pro`，不复制直连的错峰规则。1.113.1 发布版只写了旧字段 `input_cost_per_token_cache_hit`，计费器会把命中缓存的部分按普通输入计费。1.115.1 版补入 `cache_read_input_token_cost`，保留旧字段。[回归测试](tests/unit/test_deepseek_model_metadata.py)同时核对两份目录及混合命中时的实际费用。
 
 用分别编译的扩展和回环模拟上游验证 Chat、Messages、Responses 的普通与流式请求。三轮重传历史共 36 次，修复前 24 次缓存命中轮费用不符，修复后全部与原生基础单价一致。未核对真实渠道账单。
 
@@ -209,6 +211,9 @@ git diff --exit-code "$before" HEAD -- local_guardrails/request_admission.py \
     </a>
     <a href="https://www.litellm.ai/support">
         <img src="https://img.shields.io/static/v1?label=Chat%20on&message=Slack&color=black&logo=Slack&style=flat-square" alt="Slack">
+    </a>
+    <a href="https://x.com/LiteLLM">
+        <img src="https://img.shields.io/static/v1?label=Follow&amp;message=%40LiteLLM&amp;color=black&amp;logo=x&amp;style=flat-square" alt="Follow @LiteLLM on X">
     </a>
     <a href="https://codspeed.io/BerriAI/litellm?utm_source=badge">
         <img src="https://img.shields.io/endpoint?url=https://codspeed.io/badge.json" alt="CodSpeed"/>
@@ -589,7 +594,7 @@ Use `litellm.agent_eval(tasks, targets, trials=3)` to compare harness and model 
 | [GitHub Copilot (`github_copilot`)](https://docs.litellm.ai/docs/providers/github_copilot) | ✅ | ✅ | ✅ | ✅ |  |  |  |  |  |  |
 | [GitHub Models (`github`)](https://docs.litellm.ai/docs/providers/github) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Gnani (`gnani`)](https://docs.litellm.ai/docs/providers/gnani) |  |  |  |  |  | ✅ |  |  |  |  |
-| [Google - PaLM](https://docs.litellm.ai/docs/providers/palm) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
+| Google - PaLM | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Google - Vertex AI (`vertex_ai`)](https://docs.litellm.ai/docs/providers/vertex) | ✅ | ✅ | ✅ | ✅ | ✅ |  |  |  |  |  |
 | [Google AI Studio - Gemini (`gemini`)](https://docs.litellm.ai/docs/providers/gemini) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [GradientAI (`gradient_ai`)](https://docs.litellm.ai/docs/providers/gradient_ai) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
@@ -606,10 +611,10 @@ Use `litellm.agent_eval(tasks, targets, trials=3)` to compare harness and model 
 | [LiteLLM Proxy (`litellm_proxy`)](https://docs.litellm.ai/docs/providers/litellm_proxy) | ✅ | ✅ | ✅ | ✅ | ✅ |  |  |  |  |  |
 | [Llamafile (`llamafile`)](https://docs.litellm.ai/docs/providers/llamafile) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [LM Studio (`lm_studio`)](https://docs.litellm.ai/docs/providers/lm_studio) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
-| [Maritalk (`maritalk`)](https://docs.litellm.ai/docs/providers/maritalk) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
+| Maritalk (`maritalk`) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Meta - Llama API (`meta_llama`)](https://docs.litellm.ai/docs/providers/meta_llama) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Mistral AI API (`mistral`)](https://docs.litellm.ai/docs/providers/mistral) | ✅ | ✅ | ✅ | ✅ |  |  |  |  |  |  |
-| [ModelScope (`modelscope`)](https://docs.litellm.ai/docs/providers/modelscope) | ✅ | ✅ | ✅ |  | ✅ |  |  |  |  |  |
+| ModelScope (`modelscope`) | ✅ | ✅ | ✅ |  | ✅ |  |  |  |  |  |
 | [Moonshot (`moonshot`)](https://docs.litellm.ai/docs/providers/moonshot) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Morph (`morph`)](https://docs.litellm.ai/docs/providers/morph) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Nace (`nace`)](https://console.nace.ai/docs/drex) |  |  |  |  |  |  |  |  |  |  |
@@ -630,14 +635,14 @@ Use `litellm.agent_eval(tasks, targets, trials=3)` to compare harness and model 
 | [Perplexity AI (`perplexity`)](https://docs.litellm.ai/docs/providers/perplexity) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Perplexity Orchestrator (`perplexity_orchestrator`)](https://docs.litellm.ai/docs/providers/perplexity_orchestrator) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Petals (`petals`)](https://docs.litellm.ai/docs/providers/petals) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
-| [Pinstripes (`pinstripes`)](https://docs.litellm.ai/docs/providers/pinstripes) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
+| Pinstripes (`pinstripes`) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Predibase (`predibase`)](https://docs.litellm.ai/docs/providers/predibase) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Qianwen AI Platform (`qwen_ai_platform`)](https://docs.litellm.ai/docs/providers/qwencloud) | ✅ | ✅ | ✅ | ✅ | ✅ |  |  |  |  | ✅ |
 | [QwenCloud (`qwencloud`)](https://docs.litellm.ai/docs/providers/qwencloud) | ✅ | ✅ | ✅ | ✅ | ✅ |  |  |  |  | ✅ |
 | [Recraft (`recraft`)](https://docs.litellm.ai/docs/providers/recraft) |  |  |  |  | ✅ |  |  |  |  |  |
 | [Replicate (`replicate`)](https://docs.litellm.ai/docs/providers/replicate) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Sagemaker Chat (`sagemaker_chat`)](https://docs.litellm.ai/docs/providers/aws_sagemaker) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
-| [Sail (`sail`)](https://docs.litellm.ai/docs/providers/sail) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
+| Sail (`sail`) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Sambanova (`sambanova`)](https://docs.litellm.ai/docs/providers/sambanova) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [ScaleDown (`scaledown`)](https://docs.litellm.ai/docs/providers/scaledown) | ✅ |  |  |  |  |  |  |  |  |  |
 | [Snowflake (`snowflake`)](https://docs.litellm.ai/docs/providers/snowflake) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
@@ -847,7 +852,7 @@ The Terraform modules live at [`litellm/deploy/terraform/litellm/aws/`](./litell
 
 ### Verify Docker Image Signatures
 
-All LiteLLM Docker images published to GHCR are signed with [cosign](https://docs.sigstore.dev/cosign/overview/). Releases published since November 15, 2026 use keyless signing tied to our release workflow:
+All LiteLLM Docker images published to GHCR are signed with [cosign](https://docs.sigstore.dev/cosign/). Releases published since November 15, 2026 use keyless signing tied to our release workflow:
 
 ```bash
 cosign verify \

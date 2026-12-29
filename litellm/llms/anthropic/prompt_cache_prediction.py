@@ -14,6 +14,7 @@ import httpx
 from pydantic import ConfigDict, Field, JsonValue, StrictInt, TypeAdapter, ValidationError
 
 import litellm
+from litellm._internal_context import unsent_transform
 from litellm.caching.dual_cache import DualCache
 from litellm.exceptions import AuthenticationError, ServiceUnavailableError
 from litellm.llms.anthropic.common_utils import (
@@ -708,7 +709,8 @@ def prepare_native_baseline_body(request: Mapping[str, object], model: str) -> M
         owned: Final = _JSON_OBJECT.validate_python(source)
         context: Final = {**{k: v for k, v in request.items() if k not in ("metadata", "litellm_metadata")}, **owned}
         resolved_model: Final = litellm.get_llm_provider(model=model, custom_llm_provider="anthropic")[0]
-        body: Final = prepare_native_request_body(context, resolved_model, config=_BaselineAnthropicMessagesConfig())
+        with unsent_transform():
+            body: Final = prepare_native_request_body(context, resolved_model, config=_BaselineAnthropicMessagesConfig())
         return MappingProxyType(_JSON_OBJECT.validate_python(body))
     except Exception:  # noqa: BLE001  # an unsupported hypothetical request is unavailable, never an inference failure
         return None

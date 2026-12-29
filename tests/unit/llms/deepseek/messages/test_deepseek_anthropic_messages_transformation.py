@@ -445,7 +445,9 @@ def test_should_retry_on_deepseek_redacted_thinking_400():
     )
 
     assert (
-        config.should_retry_anthropic_messages_on_http_error(e=error, litellm_params={}, request_body={"messages": []})
+        config.should_retry_anthropic_messages_on_http_error(
+            e=error, litellm_params={}, request_body={"messages": []}, caller_messages=()
+        )
         is True
     )
 
@@ -460,6 +462,23 @@ def test_should_retry_on_deepseek_thinking_must_be_passed_back_400():
     assert config.should_retry_anthropic_messages_on_http_error(e=error, litellm_params={}) is True
 
 
+@pytest.mark.parametrize("stripped", [True, False])
+def test_deepseek_retries_missing_leading_thinking_only_when_stripped(stripped: bool) -> None:
+    tool: Final = {"type": "tool_use"}
+    thinking: Final = {"type": "thinking", "thinking": "plan"}
+    caller: Final = [{"role": "assistant", "content": [thinking, tool] if stripped else [tool]}]
+    sent: Final = [{"role": "assistant", "content": [tool]}]
+
+    retry: Final = DeepSeekAnthropicMessagesConfig().should_retry_anthropic_messages_on_http_error(
+        e=_http_status_error(400, "must start with a thinking block"),
+        litellm_params={},
+        request_body={"thinking": {"type": "enabled"}, "messages": sent},
+        caller_messages=caller,
+    )
+
+    assert retry is stripped
+
+
 def test_should_not_retry_on_unrelated_400():
     config = DeepSeekAnthropicMessagesConfig()
     error = _http_status_error(
@@ -467,7 +486,7 @@ def test_should_not_retry_on_unrelated_400():
         '{"error":{"message":"max_tokens is required"}}',
     )
 
-    assert config.should_retry_anthropic_messages_on_http_error(e=error, litellm_params={}) is False
+    assert config.should_retry_anthropic_messages_on_http_error(e=error, litellm_params={}, caller_messages=()) is False
 
 
 @pytest.mark.parametrize(

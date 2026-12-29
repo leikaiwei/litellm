@@ -236,8 +236,8 @@ class DeepSeekAnthropicMessagesConfig(AnthropicMessagesConfig):
     ) -> str:
         return join_api_base(deepseek_anthropic_base(api_base), "v1/messages")
 
-    @staticmethod
     def _translate_adaptive_effort_for_non_adaptive_model(
+        self,
         model: str,
         optional_params: dict[str, object],  # mutable-ok: the base hook edits the request params in place
         max_tokens: int | None,
@@ -245,7 +245,7 @@ class DeepSeekAnthropicMessagesConfig(AnthropicMessagesConfig):
     ) -> None:
         if not is_known_non_reasoning_model(model, custom_llm_provider):
             return None
-        return AnthropicMessagesConfig._translate_adaptive_effort_for_non_adaptive_model(  # pyright: ignore[reportUnknownMemberType]  # the base hook takes a bare dict
+        return super()._translate_adaptive_effort_for_non_adaptive_model(
             model=model,
             optional_params=optional_params,
             max_tokens=max_tokens,
@@ -307,7 +307,11 @@ class DeepSeekAnthropicMessagesConfig(AnthropicMessagesConfig):
         return sanitized
 
     def should_retry_anthropic_messages_on_http_error(
-        self, e: httpx.HTTPStatusError, litellm_params: Mapping[str, object], request_body: object = None
+        self,
+        e: httpx.HTTPStatusError,
+        litellm_params: Mapping[str, object],
+        request_body: object = None,
+        caller_messages: Sequence[object] = (),
     ) -> bool:
         """
         除父类的无效签名恢复外，额外覆盖 DeepSeek 因外来 thinking 块导致的 400。
@@ -318,7 +322,7 @@ class DeepSeekAnthropicMessagesConfig(AnthropicMessagesConfig):
         请求体透传父类，保留调用方明确要求的 thinking 绑定错误。
         """
         if super().should_retry_anthropic_messages_on_http_error(
-            e=e, litellm_params=dict(litellm_params), request_body=request_body
+            e=e, litellm_params=litellm_params, request_body=request_body, caller_messages=caller_messages
         ):
             return True
         return e.response.status_code == 400 and _is_deepseek_thinking_block_error(e.response.text)

@@ -4,7 +4,7 @@
 按 [LiteLLM 的自定义 guardrail 说明](https://docs.litellm.ai/docs/proxy/guardrails/custom_guardrail)
 注册，文件放在配置同目录。[示例配置](example_config.yaml) 只演示部分插件，各节列出独立的注册方式。
 
-**升级核对（v1.113.1-fork）**　原生 Messages 的部署级 guardrail 依赖 fork 的
+**升级核对（v1.115.1-fork）**　原生 Messages 的部署级 guardrail 依赖 fork 的
 [`CustomGuardrail`](../litellm/integrations/custom_guardrail.py) 补丁。
 Claude 审核还依赖核心配置和 `safeguards`，上下文准入依赖 fork 的
 [`prepare_native_request_body`](../litellm/llms/anthropic/messages/native/utils.py) 和计数选项。

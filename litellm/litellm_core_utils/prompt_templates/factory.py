@@ -11,9 +11,19 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import PurePosixPath
 from types import MappingProxyType
-from typing import Annotated, Final, NamedTuple, Protocol, TypeAlias, TypedDict, TypeVar, cast, overload
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Final,
+    NamedTuple,
+    Protocol,
+    TypeAlias,
+    TypedDict,
+    TypeVar,
+    cast,
+    overload,
+)
 
-from jinja2.sandbox import ImmutableSandboxedEnvironment
 from pydantic import BaseModel, BeforeValidator, ConfigDict, TypeAdapter, ValidationError, model_validator
 from pydantic_core import ErrorDetails, PydanticCustomError
 
@@ -55,6 +65,7 @@ from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAssistantMessage,
     ChatCompletionAssistantToolCall,
+    ChatCompletionAudioObject,
     ChatCompletionFileObject,
     ChatCompletionFileObjectFile,
     ChatCompletionFunctionMessage,
@@ -88,9 +99,14 @@ from .common_utils import (
     native_redacted_thinking_data,
     parse_tool_call_arguments,
     salvage_concatenated_tool_arguments,
+    with_forwarded_text_offsets,
+    without_text_offsets,
 )
 from .image_handling import convert_url_to_base64, is_pdf_media_type
 from .json_schema_utils import schema_with_root_ref_resolved, schema_without_unreferenced_defs
+
+if TYPE_CHECKING:
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 
 def default_pt(messages):
@@ -474,7 +490,7 @@ def phind_codellama_pt(messages):
 
 
 def _render_chat_template(
-    env: ImmutableSandboxedEnvironment,
+    env: "ImmutableSandboxedEnvironment",
     chat_template: str,
     bos_token: str,
     eos_token: str,
@@ -665,6 +681,8 @@ def _fetch_and_extract_template(
 
 async def ahf_chat_template(model: str, messages: Sequence[Mapping[str, object]], chat_template: str | None = None):
     """HuggingFace chat template (async version)"""
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+
     from litellm.litellm_core_utils.prompt_templates.huggingface_template_handler import (
         aget_chat_template_file,
         aget_tokenizer_config,
@@ -692,6 +710,8 @@ async def ahf_chat_template(model: str, messages: Sequence[Mapping[str, object]]
 
 def hf_chat_template(model: str, messages: Sequence[Mapping[str, object]], chat_template: str | None = None):
     """HuggingFace chat template (sync version)"""
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+
     from litellm.litellm_core_utils.prompt_templates.huggingface_template_handler import (
         get_chat_template_file,
         get_tokenizer_config,
@@ -1216,7 +1236,7 @@ def _azure_message(message: AllMessageValues) -> AllMessageValues:
 def convert_to_azure_openai_messages(
     messages: list[AllMessageValues],
 ) -> list[AllMessageValues]:
-    return [_azure_message(message) for message in messages]
+    return [_azure_message(without_text_offsets(message)) for message in messages]
 
 
 # ------------------------------------------------------------------------------
@@ -1463,11 +1483,11 @@ def convert_to_gemini_tool_call_invoke(
         tool_calls: Final = message.get("tool_calls", None)
         function_call: Final = message.get("function_call", None)
 
-        from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
-            VertexGeminiConfig,
-        )
+        from litellm.llms.vertex_ai.common_utils import gemini_row_flag
 
-        needs_dummy_signature: Final = model is not None and VertexGeminiConfig.is_gemini_3_or_newer(model)
+        needs_dummy_signature: Final = model is not None and gemini_row_flag(
+            model, "gemini_requires_thought_signature", custom_llm_provider=custom_llm_provider
+        )
 
         if tool_calls is not None:
             for tool in tool_calls:
@@ -1581,7 +1601,28 @@ class GeminiMediaSource:
     inline_in_tool_result: bool = False
     document_metadata: Mapping[str, object] | None = None
     spreadsheet_metadata: Mapping[str, object] | None = None
+    audio_metadata: Mapping[str, object] | None = None
     max_download_bytes: int | None = None
+    malformed_slices: tuple[str, ...] = ()
+
+
+def _malformed_slices(fields: Mapping[str, object], keys: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(key for key in keys if fields.get(key) is not None and as_str_mapping(fields.get(key)) is None)
+
+
+def require_well_formed_slices(
+    source: GeminiMediaSource, *, model: str | None, custom_llm_provider: str, drop_params: bool
+) -> GeminiMediaSource:
+    if not source.malformed_slices or drop_params:
+        return source
+    raise litellm.BadRequestError(
+        message=(
+            f"{', '.join(source.malformed_slices)} on media must be an object. "
+            "Fix them, remove them, or set drop_params=True."
+        ),
+        model=model or "",
+        llm_provider=custom_llm_provider,
+    )
 
 
 def gemini_tool_media_needs_download(source: GeminiMediaSource) -> bool:
@@ -1642,6 +1683,8 @@ def _gemini_url_media_source(url: str, fields: Mapping[str, object]) -> GeminiMe
         detail=detail if isinstance(detail, str) else None,
         video_metadata=as_str_mapping(fields.get("video_metadata")),
         inline_in_tool_result=True,
+        audio_metadata=as_str_mapping(fields.get("audio_metadata")),
+        malformed_slices=_malformed_slices(fields, ("video_metadata", "audio_metadata")),
     )
 
 
@@ -1679,11 +1722,14 @@ def gemini_media_source(content: Mapping[str, object], *, prefer_file_id: bool =
         if not isinstance(audio_data, str) or not isinstance(audio_format, str):
             return None
         audio_mime: Final = audio_format if audio_format.startswith("audio/") else f"audio/{audio_format}"
+        audio_fields: Final = {**content, **audio}
         return GeminiMediaSource(
             url=convert_generic_image_chunk_to_openai_image_obj(
                 GenericImageParsingChunk(type="base64", media_type=audio_mime, data=audio_data)
             ),
             format=audio_mime,
+            audio_metadata=as_str_mapping(audio_fields.get("audio_metadata")),
+            malformed_slices=_malformed_slices(audio_fields, ("audio_metadata",)),
         )
     if content_type not in ("file", "input_file"):
         return None
@@ -1707,6 +1753,10 @@ def gemini_media_source(content: Mapping[str, object], *, prefer_file_id: bool =
         inline_in_tool_result=source == file_data,
         document_metadata=as_str_mapping(file.get("document_metadata")),
         spreadsheet_metadata=as_str_mapping(file.get("spreadsheet_metadata")),
+        audio_metadata=as_str_mapping(file.get("audio_metadata")),
+        malformed_slices=_malformed_slices(
+            file, ("video_metadata", "document_metadata", "spreadsheet_metadata", "audio_metadata")
+        ),
     )
 
 
@@ -1721,7 +1771,10 @@ def _gemini_tool_media_part(
     drop_params: bool = False,
 ) -> VertexPartType | None:
     from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_URI_PREFIXES, gemini_fetches_url_itself
-    from litellm.llms.vertex_ai.gemini.transformation import changes_gemini_media_settings, encode_gemini_media_source
+    from litellm.llms.vertex_ai.gemini.transformation import (
+        encode_gemini_media_source,
+        vertex_supported_media_source,
+    )
 
     source: Final = gemini_media_source(content)
     if source is None:
@@ -1732,21 +1785,23 @@ def _gemini_tool_media_part(
                 llm_provider=custom_llm_provider or "gemini",
             )
         return None
-    vertex_nested: Final = nested and custom_llm_provider in ("vertex_ai", "vertex_ai_beta")
-    drops_video_settings: Final = (
-        vertex_nested
-        and content.get("type") == "video_url"
-        and changes_gemini_media_settings(source.detail, source.video_metadata)
+    checked_source: Final = require_well_formed_slices(
+        source, model=model, custom_llm_provider=custom_llm_provider or "gemini", drop_params=drop_params
     )
-    if drops_video_settings and not drop_params:
-        raise litellm.BadRequestError(
-            message=(
-                "Vertex ignores detail and video_metadata on a video inside a tool result. "
-                "Move the video to a user message, remove them, or set drop_params=True."
-            ),
-            model=model or "",
-            llm_provider=custom_llm_provider or "vertex_ai",
+    vertex: Final = custom_llm_provider in ("vertex_ai", "vertex_ai_beta")
+    vertex_nested: Final = nested and vertex
+    kept_source: Final = (
+        vertex_supported_media_source(
+            checked_source,
+            in_tool_result=nested,
+            is_video_url=content.get("type") == "video_url",
+            model=model,
+            custom_llm_provider=custom_llm_provider or "vertex_ai",
+            drop_params=drop_params,
         )
+        if vertex
+        else checked_source
+    )
     inline_only: Final = nested and not vertex_nested and not source.url.startswith(GEMINI_FILES_API_URI_PREFIXES)
     if inline_only and (source.url.startswith("gs://") or gemini_fetches_url_itself(source.url)):
         if drop_params:
@@ -1760,7 +1815,6 @@ def _gemini_tool_media_part(
             model=model or "",
             llm_provider=custom_llm_provider or "gemini",
         )
-    kept_source: Final = replace(source, detail=None, video_metadata=None) if vertex_nested else source
     try:
         encoded_source: Final = (
             replace(
@@ -1848,7 +1902,11 @@ def _function_response_part(part: VertexPartType, *, include_file_inspection: bo
     )
     selection: Final = (
         FunctionResponsePartType(
-            **gemini_file_inspection_metadata(part.get("document_metadata"), part.get("spreadsheet_metadata"))
+            **gemini_file_inspection_metadata(
+                document_metadata=part.get("document_metadata"),
+                spreadsheet_metadata=part.get("spreadsheet_metadata"),
+                audio_metadata=part.get("audio_metadata"),
+            )
         )
         if include_file_inspection
         else FunctionResponsePartType()
@@ -2422,7 +2480,7 @@ def _assistant_turn_indexes(messages: Sequence[object]) -> tuple[int, ...]:
     )
 
 
-def _split_tool_use_ids_by_message(
+def split_tool_use_ids_per_message(
     messages: Sequence[object], object_count: Callable[[object], int], sanitize: Callable[[str], str], infix: str
 ) -> tuple[Mapping[str, tuple[str, ...]], ...]:
     """Per message, the extra tool use ids each tool call of its assistant turn splits into.
@@ -2463,13 +2521,13 @@ def _split_tool_use_ids_by_message(
     return tuple(by_turn.get(turn, _NO_SPLIT_TOOL_USE_IDS) for turn in turns)
 
 
-def _split_tool_use_ids_at(
+def split_tool_use_ids_of_message(
     split_tool_use_ids_by_message: Sequence[Mapping[str, tuple[str, ...]]], message_index: int
 ) -> Mapping[str, tuple[str, ...]]:
     return split_tool_use_ids_by_message[message_index] if split_tool_use_ids_by_message else _NO_SPLIT_TOOL_USE_IDS
 
 
-def _anthropic_argument_object_count(arguments: object) -> int:
+def concatenated_argument_object_count(arguments: object) -> int:
     if not isinstance(arguments, str) or _BACK_TO_BACK_JSON_OBJECTS.search(arguments) is None:
         return 1
     try:
@@ -3436,8 +3494,129 @@ def _thinking_in_replay_order(
     )
 
 
-_STREAM_ONLY_THINKING_KEYS: Final = frozenset({"index"})
-_UNSUPPORTED_THINKING_KEYS: Final = frozenset({"index", "cache_control"})
+def _text_offset(block: object) -> int:
+    match block:
+        case {"text_offset": int() as offset} if not isinstance(offset, bool) and offset > 0:
+            return offset
+        case _:
+            return 0
+
+
+def text_split_at_thinking_blocks(
+    content: object, thinking_blocks: object
+) -> tuple[tuple[str, Mapping[str, object] | None], ...] | None:
+    """
+    A thinking block written after text carries the length of that text as
+    ``text_offset``. Pairs each block with the text written just before it, and
+    the text after the last block with ``None``, so a string ``content`` goes
+    back as the blocks the model wrote. ``None`` when no block follows text.
+    """
+    if not isinstance(content, str) or not isinstance(thinking_blocks, (list, tuple)):
+        return None
+    blocks: Final[tuple[Mapping[str, object], ...]] = tuple(
+        block
+        for block in map(as_str_mapping, cast("Sequence[object]", thinking_blocks))  # cast-ok: isinstance above
+        if block is not None
+    )
+    cuts: Final = tuple(itertools.accumulate((min(_text_offset(block), len(content)) for block in blocks), max))
+    if not any(cuts):
+        return None
+    texts: Final = tuple(content[start:end] for start, end in zip((0, *cuts), (*cuts, len(content))))
+    return (*zip(texts, blocks), (texts[-1], None))
+
+
+def assistant_content_in_written_order(message: Mapping[str, object]) -> tuple[Mapping[str, object], ...] | None:
+    """The text and thinking blocks of an assistant message as the model wrote them, ``None`` when no thinking follows text."""
+    written: Final = _content_in_written_order(message, message.get("thinking_blocks"))
+    if written is None:
+        return None
+    return tuple(
+        {key: value for key, value in part.items() if key not in _STREAM_ONLY_THINKING_KEYS} for part in written
+    )
+
+
+_WrittenPart: TypeAlias = ChatCompletionTextObject | ChatCompletionThinkingBlock
+
+
+def _text_then_block(
+    text: str, block: Mapping[str, object] | None, cache_control: Mapping[str, object]
+) -> tuple[_WrittenPart, ...]:
+    text_part: Final[tuple[_WrittenPart, ...]] = (
+        (
+            cast(  # cast-ok: the message's own cache_control, validated where the text block is replayed
+                "ChatCompletionTextObject", {"type": "text", "text": text, **cache_control}
+            ),
+        )
+        if text.strip()
+        else ()
+    )
+    if block is None:
+        return text_part
+    return (
+        *text_part,
+        cast("ChatCompletionThinkingBlock", block),  # cast-ok: a block of the message's thinking_blocks
+    )
+
+
+def _content_in_written_order(
+    message: Mapping[str, object], thinking_blocks: object
+) -> tuple[_WrittenPart, ...] | None:
+    if message.get("content") == EMPTY_TEXT_PLACEHOLDER:
+        return None
+    written: Final = text_split_at_thinking_blocks(
+        message.get("content"), with_forwarded_text_offsets(message, thinking_blocks)
+    )
+    if written is None:
+        return None
+    last_text: Final = max((index for index, (text, _) in enumerate(written) if text.strip()), default=None)
+    cache_control: Final = {"cache_control": message["cache_control"]} if "cache_control" in message else {}
+    return tuple(
+        itertools.chain.from_iterable(
+            _text_then_block(text, block, cache_control if index == last_text else {})
+            for index, (text, block) in enumerate(written)
+        )
+    )
+
+
+_AssistantContentPart: TypeAlias = (
+    ChatCompletionTextObject
+    | ChatCompletionThinkingBlock
+    | ChatCompletionRedactedThinkingBlock
+    | ChatCompletionImageObject
+    | ChatCompletionAudioObject
+    | ChatCompletionFileObject
+)
+
+
+def _converse_content_in_written_order(
+    message: Mapping[str, object],
+) -> list[_AssistantContentPart] | None:  # mutable-ok: the Converse builders only walk list content
+    """
+    The assistant content with each thinking block where the model wrote it,
+    or ``None`` when the message does not say where its thinking blocks go.
+    """
+    thinking_blocks: Final = message.get("thinking_blocks")
+    written: Final = _content_in_written_order(message, thinking_blocks)
+    if written is not None:
+        return list(written)
+    content: Final = message.get("content")
+    if not isinstance(content, list):
+        return None
+    parts: Final = cast("list[object]", content)  # cast-ok: isinstance above
+    if not any(_as_thinking_block(item) is not None for item in parts):
+        return None
+    missing: Final = (
+        cast("Sequence[object]", thinking_blocks)  # cast-ok: isinstance on this line's condition
+        if isinstance(thinking_blocks, (list, tuple))
+        else ()
+    )
+    return cast(  # cast-ok: the message's own content parts and thinking blocks
+        "list[_AssistantContentPart]", list(_with_missing_thinking_blocks(parts, missing))
+    )
+
+
+_STREAM_ONLY_THINKING_KEYS: Final = frozenset({"index", "text_offset"})
+_UNSUPPORTED_THINKING_KEYS: Final = frozenset({"index", "text_offset", "cache_control"})
 
 
 def _without_keys(
@@ -3543,8 +3722,8 @@ def anthropic_messages_pt(
     replaced_server_tool_answers: Final = server_tool_answers_replaced_by_their_result(messages)
     client_answered_tool_ids: Final = _tool_call_ids_in_tool_messages(messages) - replaced_server_tool_answers
     rename_tool_use_id: Final = sanitize_anthropic_tool_use_id if rewrites_tool_use_ids else _callers_tool_use_id
-    split_tool_use_ids_by_message: Final = _split_tool_use_ids_by_message(
-        messages, _anthropic_argument_object_count, rename_tool_use_id, "__concat_"
+    split_tool_use_ids_by_message: Final = split_tool_use_ids_per_message(
+        messages, concatenated_argument_object_count, rename_tool_use_id, "__concat_"
     )
 
     # add role=tool support to allow function call result/error submission
@@ -3683,7 +3862,7 @@ def anthropic_messages_pt(
                 user_content.extend(
                     _anthropic_tool_results_for_split_ids(
                         _tool_result,
-                        _split_tool_use_ids_at(split_tool_use_ids_by_message, msg_i).get(
+                        split_tool_use_ids_of_message(split_tool_use_ids_by_message, msg_i).get(
                             str(message_field(user_message_types_block, "tool_call_id")), ()
                         ),
                     )
@@ -3748,7 +3927,7 @@ def anthropic_messages_pt(
                     tool_results=_provider_specific_fields.get("tool_results"),
                     answered_tool_ids=client_answered_tool_ids,
                     server_tool_call_ids=_server_tool_call_ids(assistant_content_block),
-                    split_tool_use_ids=_split_tool_use_ids_at(split_tool_use_ids_by_message, msg_i),
+                    split_tool_use_ids=split_tool_use_ids_of_message(split_tool_use_ids_by_message, msg_i),
                     rename_tool_use_id=rename_tool_use_id,
                 )
                 if assistant_tool_calls is not None
@@ -3867,10 +4046,17 @@ def anthropic_messages_pt(
                 # SEQUENTIAL MODE: No server tool calls, or no thinking blocks,
                 # or content is a list. Use the original sequential approach.
 
-                _content_is_list = "content" in assistant_content_block and isinstance(
-                    assistant_content_block["content"], list
+                _written_order = _content_in_written_order(assistant_content_block, _raw_thinking_blocks)
+                _content_is_list = _written_order is not None or (
+                    "content" in assistant_content_block and isinstance(assistant_content_block["content"], list)
                 )
-                _content_list = assistant_content_block.get("content") if _content_is_list else None
+                _content_list = (
+                    _written_order
+                    if _written_order is not None
+                    else assistant_content_block.get("content")
+                    if _content_is_list
+                    else None
+                )
 
                 if not _content_is_list:  # IMPORTANT: ADD THIS FIRST, ELSE ANTHROPIC WILL RAISE AN ERROR
                     assistant_content.extend(replayed_thinking_blocks)
@@ -5403,8 +5589,30 @@ def _ensure_document_messages_have_text(
     return [_with_text_when_document_only(message) for message in contents]
 
 
+def _thinking_follows_earlier_text(
+    assistant_content: Sequence[BedrockContentBlock], message: Mapping[str, object]
+) -> bool:
+    """
+    The Responses API sends a turn that wrote thinking after text back as a text
+    message followed by the message with the thinking, whose blocks keep
+    ``text_offset`` to say they do not open the turn.
+    """
+    thinking_blocks: Final = message.get("thinking_blocks")
+    return (
+        isinstance(thinking_blocks, (list, tuple))
+        and any(
+            "text_offset" in block
+            for block in map(as_str_mapping, cast("Sequence[object]", thinking_blocks))  # cast-ok: isinstance above
+            if block is not None
+        )
+        and any("text" in block for block in assistant_content)
+    )
+
+
 def _sort_bedrock_assistant_content_blocks(
     blocks: list[BedrockContentBlock],
+    *,
+    thinking_in_written_order: bool = False,
 ) -> list[BedrockContentBlock]:
     """
     Sort assistant content blocks so that ``text`` blocks appear before
@@ -5421,11 +5629,16 @@ def _sort_bedrock_assistant_content_blocks(
       0 - reasoningContent
       1 - text / image / document / video / other non-tool blocks
       2 - toolUse
+
+    A thinking block is signed over the text written before it, so with
+    ``thinking_in_written_order`` a ``reasoningContent`` block keeps its place
+    among the text blocks. Only a target that takes signed thinking back
+    gets this order.
     """
 
     def _sort_key(block: BedrockContentBlock) -> int:
         if "reasoningContent" in block:
-            return 0
+            return 1 if thinking_in_written_order else 0
         if "toolUse" in block:
             return 2
         if "cachePoint" in block:
@@ -5859,7 +6072,7 @@ class BedrockConverseMessagesProcessor:
             messages, model, llm_provider, user_continue_message
         )
         message_objects: Final = cast(Sequence[object], messages)  # cast-ok: the builders take an untyped list
-        split_tool_use_ids_by_message: Final = _split_tool_use_ids_by_message(
+        split_tool_use_ids_by_message: Final = split_tool_use_ids_per_message(
             messages, _bedrock_argument_object_count, _sanitize_bedrock_tool_use_id, "_"
         )
         message_count: Final = len(messages)
@@ -5965,7 +6178,7 @@ class BedrockConverseMessagesProcessor:
                 tool_content.extend(
                     _bedrock_tool_results_for_split_ids(
                         tool_call_result,
-                        _split_tool_use_ids_at(split_tool_use_ids_by_message, msg_i).get(
+                        split_tool_use_ids_of_message(split_tool_use_ids_by_message, msg_i).get(
                             str(message_field(current_message, "tool_call_id")), ()
                         ),
                     )
@@ -6017,17 +6230,33 @@ class BedrockConverseMessagesProcessor:
                 else:
                     contents.append(BedrockMessageBlock(role="user", content=tool_content))
             assistant_content: list[BedrockContentBlock] = []
+            _thinking_in_written_order = False
             ## MERGE CONSECUTIVE ASSISTANT CONTENT ##
             while msg_i < message_count and messages[msg_i]["role"] == "assistant":
                 assistant_message_block = get_assistant_message_block_or_continue_message(
                     message=messages[msg_i],
                     assistant_continue_message=assistant_continue_message,
                 )
-                _assistant_content = assistant_message_block.get("content", None)
+                _written_content = (
+                    None if drop_signed_thinking else _converse_content_in_written_order(assistant_message_block)
+                )
+                _thinking_in_written_order = (
+                    _thinking_in_written_order
+                    or _written_content is not None
+                    or (
+                        not drop_signed_thinking
+                        and _thinking_follows_earlier_text(assistant_content, assistant_message_block)
+                    )
+                )
+                _assistant_content = (
+                    assistant_message_block.get("content", None) if _written_content is None else _written_content
+                )
                 thinking_blocks = assistant_message_block.get("thinking_blocks")
                 converted_thinking_blocks = (
                     BedrockConverseMessagesProcessor.translate_thinking_blocks_to_reasoning_content_blocks(
-                        _thinking_in_replay_order(_assistant_content, thinking_blocks),
+                        ()
+                        if _written_content is not None
+                        else _thinking_in_replay_order(_assistant_content, thinking_blocks),
                         to_claude=to_claude,
                         drop_signed=drop_signed_thinking,
                     )
@@ -6041,7 +6270,19 @@ class BedrockConverseMessagesProcessor:
                     assistants_parts: list[BedrockContentBlock] = []
                     for element in _assistant_content:
                         if isinstance(element, dict):
-                            if element["type"] == "text":
+                            if (
+                                _written_content is not None
+                                and (_written_thinking := _as_thinking_block(element)) is not None
+                            ):
+                                assistants_parts = BedrockConverseMessagesProcessor.add_thinking_blocks_to_assistant_content(
+                                    thinking_blocks=BedrockConverseMessagesProcessor.translate_thinking_blocks_to_reasoning_content_blocks(
+                                        (_written_thinking,),
+                                        to_claude=to_claude,
+                                        drop_signed=drop_signed_thinking,
+                                    ),
+                                    assistant_parts=assistants_parts,
+                                )
+                            elif element["type"] == "text":
                                 # Skip completely empty strings to avoid blank content blocks
                                 if element.get("text", "").strip():
                                     assistants_part = BedrockContentBlock(text=element["text"])
@@ -6100,7 +6341,7 @@ class BedrockConverseMessagesProcessor:
                             model=model,
                             deployment_model=deployment_model,
                             model_info=model_info,
-                            split_tool_use_ids=_split_tool_use_ids_at(split_tool_use_ids_by_message, msg_i),
+                            split_tool_use_ids=split_tool_use_ids_of_message(split_tool_use_ids_by_message, msg_i),
                         )
                     )
 
@@ -6111,7 +6352,9 @@ class BedrockConverseMessagesProcessor:
                     _deduplicate_bedrock_content_blocks(assistant_content, "toolUse"), _reasoning_identity
                 )
             )
-            assistant_content = _sort_bedrock_assistant_content_blocks(assistant_content)
+            assistant_content = _sort_bedrock_assistant_content_blocks(
+                assistant_content, thinking_in_written_order=_thinking_in_written_order
+            )
 
             if assistant_content:
                 contents.append(BedrockMessageBlock(role="assistant", content=assistant_content))
@@ -6345,7 +6588,7 @@ def _bedrock_converse_messages_pt(
         messages, model, llm_provider, user_continue_message
     )
     message_objects: Final = cast(Sequence[object], messages)  # cast-ok: the builders take an untyped list
-    split_tool_use_ids_by_message: Final = _split_tool_use_ids_by_message(
+    split_tool_use_ids_by_message: Final = split_tool_use_ids_per_message(
         messages, _bedrock_argument_object_count, _sanitize_bedrock_tool_use_id, "_"
     )
     message_count: Final = len(messages)
@@ -6451,7 +6694,7 @@ def _bedrock_converse_messages_pt(
             tool_content.extend(
                 _bedrock_tool_results_for_split_ids(
                     tool_call_result,
-                    _split_tool_use_ids_at(split_tool_use_ids_by_message, msg_i).get(
+                    split_tool_use_ids_of_message(split_tool_use_ids_by_message, msg_i).get(
                         str(message_field(current_message, "tool_call_id")), ()
                     ),
                 )
@@ -6503,17 +6746,33 @@ def _bedrock_converse_messages_pt(
             else:
                 contents.append(BedrockMessageBlock(role="user", content=tool_content))
         assistant_content: list[BedrockContentBlock] = []
+        _thinking_in_written_order = False
         ## MERGE CONSECUTIVE ASSISTANT CONTENT ##
         while msg_i < message_count and messages[msg_i]["role"] == "assistant":
             assistant_message_block = get_assistant_message_block_or_continue_message(
                 message=messages[msg_i],
                 assistant_continue_message=assistant_continue_message,
             )
-            _assistant_content = assistant_message_block.get("content", None)
+            _written_content = (
+                None if drop_signed_thinking else _converse_content_in_written_order(assistant_message_block)
+            )
+            _thinking_in_written_order = (
+                _thinking_in_written_order
+                or _written_content is not None
+                or (
+                    not drop_signed_thinking
+                    and _thinking_follows_earlier_text(assistant_content, assistant_message_block)
+                )
+            )
+            _assistant_content = (
+                assistant_message_block.get("content", None) if _written_content is None else _written_content
+            )
             thinking_blocks = assistant_message_block.get("thinking_blocks")
             converted_thinking_blocks = (
                 BedrockConverseMessagesProcessor.translate_thinking_blocks_to_reasoning_content_blocks(
-                    _thinking_in_replay_order(_assistant_content, thinking_blocks),
+                    ()
+                    if _written_content is not None
+                    else _thinking_in_replay_order(_assistant_content, thinking_blocks),
                     to_claude=to_claude,
                     drop_signed=drop_signed_thinking,
                 )
@@ -6527,7 +6786,19 @@ def _bedrock_converse_messages_pt(
                 assistants_parts: list[BedrockContentBlock] = []
                 for element in _assistant_content:
                     if isinstance(element, dict):
-                        if element["type"] == "text":
+                        if (
+                            _written_content is not None
+                            and (_written_thinking := _as_thinking_block(element)) is not None
+                        ):
+                            assistants_parts = BedrockConverseMessagesProcessor.add_thinking_blocks_to_assistant_content(
+                                thinking_blocks=BedrockConverseMessagesProcessor.translate_thinking_blocks_to_reasoning_content_blocks(
+                                    (_written_thinking,),
+                                    to_claude=to_claude,
+                                    drop_signed=drop_signed_thinking,
+                                ),
+                                assistant_parts=assistants_parts,
+                            )
+                        elif element["type"] == "text":
                             # AWS Bedrock doesn't allow empty or whitespace-only text content
                             # Skip completely empty strings to avoid blank content blocks
                             if element.get("text", "").strip():
@@ -6585,7 +6856,7 @@ def _bedrock_converse_messages_pt(
                         model=model,
                         deployment_model=deployment_model,
                         model_info=model_info,
-                        split_tool_use_ids=_split_tool_use_ids_at(split_tool_use_ids_by_message, msg_i),
+                        split_tool_use_ids=split_tool_use_ids_of_message(split_tool_use_ids_by_message, msg_i),
                     )
                 )
 
@@ -6596,7 +6867,9 @@ def _bedrock_converse_messages_pt(
                 _deduplicate_bedrock_content_blocks(assistant_content, "toolUse"), _reasoning_identity
             )
         )
-        assistant_content = _sort_bedrock_assistant_content_blocks(assistant_content)
+        assistant_content = _sort_bedrock_assistant_content_blocks(
+            assistant_content, thinking_in_written_order=_thinking_in_written_order
+        )
 
         if assistant_content:
             contents.append(BedrockMessageBlock(role="assistant", content=assistant_content))
@@ -6649,11 +6922,11 @@ def add_cache_point_tool_block(
 ) -> BedrockToolBlock | None:
     from litellm.llms.bedrock.common_utils import (
         bedrock_cache_point_ttl_supported,
-        bedrock_model_accepts_cache_points,
+        bedrock_model_accepts_tool_cache_points,
     )
 
     cache_control: Final = tool.get("cache_control", None)
-    if cache_control is not None and bedrock_model_accepts_cache_points(model, deployment_model, model_info):
+    if cache_control is not None and bedrock_model_accepts_tool_cache_points(model, deployment_model, model_info):
         cache_point: Final = cache_control.get("type", "ephemeral")
         if cache_point == "ephemeral":
             cache_point_block: Final[CachePointBlock] = {"type": "default"}
@@ -7029,6 +7302,16 @@ def _render_custom_prompt_template(template: Mapping[str, object], messages: Seq
     )
 
 
+def _custom_prompt_part_text(part: object) -> str:
+    match part:
+        case str() as text:
+            return text
+        case {"text": str() as text}:
+            return text
+        case _:
+            return ""
+
+
 def custom_prompt(
     role_dict: Mapping[str, Mapping[str, str]],
     messages: list,
@@ -7054,14 +7337,13 @@ def custom_prompt(
         post_message_str = (
             role_dict[role]["post_message"] if role in role_dict and "post_message" in role_dict[role] else ""
         )
-        if isinstance(message["content"], str):
-            prompt += pre_message_str + message["content"] + post_message_str
-        elif isinstance(message["content"], list):
-            text_str = ""
-            for content in message["content"]:
-                if content.get("text", None) is not None and isinstance(content["text"], str):
-                    text_str += content["text"]
-            prompt += pre_message_str + text_str + post_message_str
+        match message.get("content"):
+            case str() as text:
+                prompt += pre_message_str + text + post_message_str
+            case list() as parts:
+                prompt += pre_message_str + "".join(map(_custom_prompt_part_text, parts)) + post_message_str
+            case _:
+                pass
 
         if role == "assistant":
             prompt += eos_token
