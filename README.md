@@ -2,13 +2,13 @@
 
 本仓库基于 [BerriAI/litellm](https://github.com/BerriAI/litellm)。本次核对以已合入的 [v1.115.1](https://github.com/BerriAI/litellm/releases/tag/v1.115.1)（`e52bd401869`）为准。下文时间均为北京时间。
 
-**已发布**　[v1.113.1-fork](https://github.com/leikaiwei/litellm/tree/v1.113.1-fork) 对应 `516d45d5d67`。2026-12-11 04:15 主代理与 usage-api 切换到同一镜像 `leikaiwei/litellm@sha256:b55889c74c979f0aaba6486ab8440b7817f3a21916ab27ab657cceef1f167a8d`。[构建记录](https://github.com/leikaiwei/litellm/actions/runs/48622937132) · [发布流程](litellm/deploy/docker/README.md#fork-发布流程)
+**已发布**　[v1.115.1-fork](https://github.com/leikaiwei/litellm/tree/v1.115.1-fork) 对应 `a2986824dc9`。2026-12-30 03:46 主代理和 usage-api 恢复服务，使用同一镜像 `leikaiwei/litellm@sha256:44af72908790e50b0fffd36a26be2d81bba80f623418ff17373e53a97ac387f6`。[构建记录](https://github.com/leikaiwei/litellm/actions/runs/52583543479) · [发布流程](litellm/deploy/docker/README.md#fork-发布流程)
 
 **1.115.1 合并说明**　计费入口迁至 `cost/entry.py`，保留本地计价开关和目录补缺。DeepSeek Messages 向上游重试判断传入原始消息，同时保留跨模型历史修复。缓存预测沿用上游的模拟转换上下文。升级旧账本实例时显式设置 `general_settings.use_spend_logs_ledger: true`，新版默认关闭。
 
-**主分支待发布**　2026-12-12 在 `6c6b5ff811e` 补齐 `anthropic/deepseek-v4-pro` 的缓存读取单价。上述镜像仍使用旧目录。外置插件、用量服务脚本和宿主机定时任务独立部署，不能从镜像标签推断它们的版本。
+**价格目录**　发布版已包含 `6c6b5ff811e` 补齐的 `anthropic/deepseek-v4-pro` 缓存读取单价。候选镜像的内置目录与发布标签逐字节一致。
 
-**外部组件已同步**　同日将生产使用的[准入插件](local_guardrails/README.md#request_admission-请求上下文准入)和[30 天正文清理](scripts/spend_log_body_retention.md)同步至 `main`，保留两条维护分支的提交历史。本次没有更换生产文件或发布镜像。下次同步上游时，从包含这两项的主分支开始，按[升级核对步骤](#下次同步)一起验收。
+**外部组件**　[准入插件](local_guardrails/README.md#request_admission-请求上下文准入)和[30 天正文清理](scripts/spend_log_body_retention.md)已纳入发布源码。实际插件、用量服务脚本和宿主机任务仍独立部署，本轮保留原文件及清理进度。
 
 [现存补丁](#现存补丁) · [外部组件](#外部组件) · [已移除的补丁](#已移除的补丁) · [同步与发布记录](#同步与发布记录) · [下次同步](#下次同步)
 
@@ -112,7 +112,7 @@ Chat 转换器移除 `function.parameters` 顶层的 `custom` 元数据，递归
 - ~~**Python 价格目录补缺**~~　1.113.1 移除 `get_model_cost_map.py` 旧实现及对应测试。补缺策略迁到 Rust，仍需维护。
 - ~~**Claude 每轮生成前无条件远程计数**~~　`1fe2691bfa1` 取消逐次调用。~~仅本地检查~~ 随后由 `af0c9b74b36` 改为按阈值复核，~~700000 触发线~~ 在 `7115053d9da` 降为 500000。
 - ~~**Router 和供应商层参数兼容拦截**~~　`bc0cbe644d0` 撤回 `07809f68f9e`，改由 `8eea27217d3` 的外部 guardrail 处理。
-- ~~**核心请求准入与工具字段错误路径**~~　`db202571ce2` 撤回 `27e276c5112`、`0d923ebc042`。现由外置准入插件执行策略。`llms/openai/responses/transformation.py` 剩余差异仅为 schema 的类型声明。
+- ~~**核心请求准入与工具字段错误路径**~~　`db202571ce2` 撤回 `27e276c5112`、`0d923ebc042`。现由外置准入插件执行策略。1.115.1 移除最后一处冗余类型转换，`llms/openai/responses/transformation.py` 和上游一致。
 - ~~**首次 Claude Code 审核放行实现**~~　`083960e2de5` 撤回初版。后续按协议分流和显式配置的版本仍在维护。
 - ~~**tool_result_trailing_text 尾块注入**~~　`9b6520d687c` 移除插件、测试和示例注册。识图插件不再承担尾块处理。
 - ~~**DeepSeek 400 后直接剥离 thinking**~~　`ce94690c133` 改为有条件修复历史再重试，保留已有可用块。
@@ -120,10 +120,13 @@ Chat 转换器移除 `function.parameters` 顶层的 `custom` 元数据，递归
 
 ## 同步与发布记录
 
+**2026-12-30 核对**　以 `v1.113.1` 和同步前的 `2117813d4c7` 区分稳定分支和 fork 的改动。发布标签对比 `v1.115.1` 有 97 个差异文件。核对镜像内 21 份 Python 和 JSON 文件、两个服务的 15 个挂载和原有 46 个部署 ID。隔离库完成迁移后，新旧代理都通过同一计费测试，每次模拟请求使用唯一响应 ID。
+
 **2026-12-12 核对**　`v1.113.1-fork` 对比上游同版共 97 个差异文件，含 `litellm/` 下 32 个文件、两个外部组件目录 26 个、`tests/` 下 29 个、宿主机维护文件 4 个，以及根目录和工作流 6 个。两个运行容器的 22 个包内 Python 和 JSON 文件均与发布标签一致。另核对了 [v1.113.3](https://github.com/BerriAI/litellm/releases/tag/v1.113.3) 和 [上游 main 快照](https://github.com/BerriAI/litellm/commit/04f1b9478b7c52c3eb44930ea54b8b4d72d74a9f)，均未合入。前者有 9 个文件与 fork 改动重叠，按 `v1.113.1` 为基点试合无文本冲突。后者已拆分计价入口，升级时还需跟踪 [#56131](https://github.com/BerriAI/litellm/pull/56131) 和 [#57015](https://github.com/BerriAI/litellm/pull/57015)。
 
 | 上游版本 | 合并与发布源码 | 实际切换及复核 |
 |---|---|---|
+| 1.115.1 | `bdd46ef41c7`，[发布 `a2986824dc9`](https://github.com/leikaiwei/litellm/actions/runs/52583543479) | 12-30 03:46 恢复就绪，探测中断 124 秒。17 项迁移完成，三个账本索引有效。管理界面、用量查询、Chat、Responses、Messages、流式和账本投递通过。 |
 | 1.113.1 | `31c0164f822`，发布 `516d45d5d67` | 12-11 04:15 恢复就绪，中断 212 秒。36 项迁移完成。管理界面、用量查询、Chat、Responses、Messages 和计费投递通过。保留现场外置插件。 |
 | 1.110.2 | `5dac8bb6f06`，[发布 `e3fc0f2e964`](https://github.com/leikaiwei/litellm/actions/runs/44879592469) | 11-21 17:03 主代理与 usage-api 已升级。8 项迁移完成，中断 132 秒。11-22 另行切换 SpendLogs，核对基础字段、视图和计费投递。 |
 | 1.109.0 | `e891a995855`，[发布 `4972faa706f`](https://github.com/leikaiwei/litellm/actions/runs/43062709338) | 11-13 01:47 恢复就绪，中断约 138 秒。5 项迁移完成。Anthropic 路径迁到 `messages/native` 和 `messages/adapters`。 |
@@ -149,8 +152,8 @@ Chat 转换器移除 `function.parameters` 顶层的 `custom` 元数据，递归
 先确认上游正式标签、上次合入的上游标签和 fork 发布标签。以下命令以本轮核对为例，直接比较两棵树，避免把不同稳定分支之间的差异算进 fork。
 
 ```bash
-base=v1.113.1
-release=v1.113.1-fork
+base=v1.115.1
+release=v1.115.1-fork
 git merge-base --is-ancestor "$base" "$release"
 git diff --name-status "$base" "$release"
 git diff --name-status "$release" HEAD
