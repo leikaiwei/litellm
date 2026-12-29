@@ -710,7 +710,9 @@ def prepare_native_baseline_body(request: Mapping[str, object], model: str) -> M
         context: Final = {**{k: v for k, v in request.items() if k not in ("metadata", "litellm_metadata")}, **owned}
         resolved_model: Final = litellm.get_llm_provider(model=model, custom_llm_provider="anthropic")[0]
         with unsent_transform():
-            body: Final = prepare_native_request_body(context, resolved_model, config=_BaselineAnthropicMessagesConfig())
+            body: Final = prepare_native_request_body(
+                context, resolved_model, config=_BaselineAnthropicMessagesConfig()
+            )
         return MappingProxyType(_JSON_OBJECT.validate_python(body))
     except Exception:  # noqa: BLE001  # an unsupported hypothetical request is unavailable, never an inference failure
         return None
